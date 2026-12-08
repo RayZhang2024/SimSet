@@ -1,4 +1,4 @@
-# SimSetup Agent Notes
+# SimSet Agent Notes
 
 - Keep diffraction analysis code modular under `diffraction/`; avoid adding fitting or file-format logic directly to `gui_app.py`.
 - Do not copy Mantid, GSAS-II, or Open GENIE source into this repository. Optional external integrations should call the user's local installation.

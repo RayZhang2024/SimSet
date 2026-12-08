@@ -163,7 +163,7 @@ class BatchFitWorker(QObject):
 
     def _run_isolated_fit(self, request: SpectrumFitRequest, deadline: float) -> tuple[str, object]:
         process = None
-        with tempfile.TemporaryDirectory(prefix="simsetup-diffraction-fit-") as directory:
+        with tempfile.TemporaryDirectory(prefix="simset-diffraction-fit-") as directory:
             request_path = Path(directory) / "request.pkl"
             result_path = Path(directory) / "result.pkl"
             checkpoint_path = Path(directory) / "checkpoint.pkl"

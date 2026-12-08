@@ -1,6 +1,6 @@
-# SimSetup Placement Tab User Manual
+# SimSet Placement Tab User Manual
 
-This manual covers only the Placement tab in SimSetup. The Placement tab is used to load a sample model, fit the model position from measured feature points, inspect the sample in the instrument view, estimate path lengths and exposure values, and create placement output files.
+This manual covers only the Placement tab in SimSet. The Placement tab is used to load a sample model, fit the model position from measured feature points, inspect the sample in the instrument view, estimate path lengths and exposure values, and create placement output files.
 
 ## Start the App
 
