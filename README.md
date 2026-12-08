@@ -1,4 +1,8 @@
-# Sample Placement Fit Prototype
+# SimSet
+
+SimSet is a desktop application for fitting and visualizing sample placement on an instrument stage.
+
+Existing project archives remain compatible: SimSet continues to read and write the `.simsetup` format.
 
 ## Environment setup
 
@@ -52,7 +56,7 @@ uncertainty model, and remaining scientific validation gaps.
 Optional startup inputs:
 
 ```powershell
-python .\gui_app.py --csv .\example_measurements.csv --mesh .\sample.stl
+python .\gui_app.py --csv .\example_measurements1.csv --mesh .\sample.stl
 ```
 
 The GUI supports:
@@ -105,7 +109,7 @@ label,model_x,model_y,model_z,stage_x,stage_y,stage_z
 
 Each row is one measured feature point.
 
-An example file is included at [example_measurements.csv](/c:/Users/fov76845/GitProjects/SimSetup/example_measurements.csv).
+An example file is included at [example_measurements1.csv](example_measurements1.csv).
 
 ## Usage
 
@@ -124,7 +128,7 @@ python .\placement_fit.py .\measurements.csv
 Run the included example dataset:
 
 ```powershell
-python .\placement_fit.py .\example_measurements.csv
+python .\placement_fit.py .\example_measurements1.csv
 ```
 
 ## Outputs

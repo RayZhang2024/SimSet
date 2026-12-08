@@ -185,7 +185,7 @@ STRESS_TABLE_HEADERS = [
 PROJECT_ARCHIVE_VERSION = 1
 PROJECT_MANIFEST_NAME = "project.json"
 PROJECT_EMBEDDED_MESH_NAME = "mesh.stl"
-PROJECT_FILE_FILTER = "SimSetup project (*.simsetup);;All files (*.*)"
+PROJECT_FILE_FILTER = "SimSet project (*.simsetup);;All files (*.*)"
 MESH_FILE_FILTER = "Mesh/CAD files (*.stl *.sat *.ply *.obj *.off *.glb *.gltf);;All files (*.*)"
 MICROSTRAIN_SCALE = 1_000_000.0
 DEFAULT_UI_FONT_POINT_SIZE = 7.0
@@ -4320,7 +4320,7 @@ class PointPickerPanel(QWidget):
 class MainWindow(QMainWindow):
     def __init__(self, enable_3d: bool = True) -> None:
         super().__init__()
-        self.setWindowTitle("Sample Setup Fitting")
+        self.setWindowTitle("SimSet - Sample Setup Fitting")
         self.resize(1600, 960)
         self.setWindowState(self.windowState() | Qt.WindowMaximized)
 
@@ -5295,7 +5295,7 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(tab)
         label = QLabel(
             "The Diffraction tab could not be loaded. Install the diffraction dependencies in requirements.txt "
-            f"and restart SimSetup.\n\nImport error: {DIFFRACTION_TAB_IMPORT_ERROR}"
+            f"and restart SimSet.\n\nImport error: {DIFFRACTION_TAB_IMPORT_ERROR}"
         )
         label.setWordWrap(True)
         layout.addWidget(label)
@@ -7953,7 +7953,7 @@ class MainWindow(QMainWindow):
             try:
                 payload = json.loads(archive.read(PROJECT_MANIFEST_NAME).decode("utf-8"))
             except KeyError as exc:
-                raise ValueError("The selected file does not contain a SimSetup project manifest.") from exc
+                raise ValueError("The selected file does not contain a SimSet project manifest.") from exc
 
             version = int(payload.get("version", 0))
             if version != PROJECT_ARCHIVE_VERSION:
@@ -10475,7 +10475,7 @@ class MainWindow(QMainWindow):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="GUI for fitting and visualizing sample placement on the stage.")
+    parser = argparse.ArgumentParser(description="SimSet desktop application for fitting and visualizing sample placement on the stage.")
     parser.add_argument("--csv", type=Path, help="Optional measurement CSV to load on startup.")
     parser.add_argument("--mesh", type=Path, help="Optional sample mesh to load on startup.")
     parser.add_argument("--smoke-test", action="store_true", help="Initialize the GUI without entering the event loop.")
@@ -10492,6 +10492,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
 
     app = QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
+    app.setApplicationName("SimSet")
     apply_application_ui_font(app, DEFAULT_UI_FONT_POINT_SIZE)
     window = MainWindow(enable_3d=not args.smoke_test)
 

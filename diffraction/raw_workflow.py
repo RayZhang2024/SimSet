@@ -414,7 +414,7 @@ def save_raw_calibration_bundle(bundle: RawCalibrationBundle, path: str | Path) 
 def load_raw_calibration_bundle(path: str | Path) -> RawCalibrationBundle:
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
     if payload.get("format") != RAW_WORKFLOW_FORMAT or payload.get("version") != RAW_WORKFLOW_VERSION:
-        raise ValueError("Unsupported SimSetup raw calibration file format or version.")
+        raise ValueError("Unsupported ENGIN-X raw calibration file format or version.")
     banks = tuple(
         RawBankCalibrationRecord(**{
             **record,
