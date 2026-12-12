@@ -87,7 +87,7 @@ class SurfaceCornerDetectionTests(unittest.TestCase):
 
         self.assertEqual(corners.shape, (0, 3))
 
-    def test_repository_plate_models_return_four_outline_corners(self) -> None:
+    def test_repository_plate_models_preserve_resolved_thickness_corners(self) -> None:
         for name in (
             "big2.stl",
             "big2_local.stl",
@@ -100,20 +100,23 @@ class SurfaceCornerDetectionTests(unittest.TestCase):
 
                 corners = detect_surface_corners(mesh)
 
-                self.assertEqual(len(corners), 4)
+                # big5 has resolved end faces: retain both thickness sides.
+                expected_count = 8 if name.startswith("big5") else 4
+                self.assertEqual(len(corners), expected_count)
                 self.assertTrue(np.isfinite(corners).all())
                 for point in corners:
                     closest = mesh.points[mesh.find_closest_point(point)]
                     np.testing.assert_allclose(closest, point, atol=1e-8)
 
-    def test_repository_bent_body_keeps_only_stable_end_corners(self) -> None:
+    def test_repository_bent_body_keeps_all_eight_tip_corners(self) -> None:
         mesh = pv.read(MODEL / "bent2_1_local_frame.stl").triangulate().clean()
 
         corners = detect_surface_corners(mesh)
 
-        self.assertEqual(len(corners), 1)
-        closest = mesh.points[mesh.find_closest_point(corners[0])]
-        np.testing.assert_allclose(closest, corners[0], atol=1e-8)
+        self.assertEqual(len(corners), 8)
+        for point in corners:
+            closest = mesh.points[mesh.find_closest_point(point)]
+            np.testing.assert_allclose(closest, point, atol=1e-8)
 
     def test_invalid_threshold_is_rejected(self) -> None:
         with self.assertRaises(CornerDetectionError):
