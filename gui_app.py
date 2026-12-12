@@ -9,7 +9,7 @@ import os
 import sys
 import zipfile
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, Generator, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pyvista as pv
@@ -40,6 +40,7 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QMenuBar,
     QPlainTextEdit,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QShortcut,
@@ -107,6 +108,7 @@ from placement_fit import (
 )
 from auto_realign import AutoRealignError, estimate_auto_realign, triangulated_faces
 from corner_detection import CornerDetectionError, detect_surface_corners
+from scene_tasks import SceneTask
 from diffraction.acquisition import (
     AcquisitionObservation,
     MaterialAcquisitionProfile,
@@ -4660,6 +4662,14 @@ class MainWindow(QMainWindow):
             render=False,
         )
 
+    def _scene_distance_evaluator(self, mesh):
+        key = (id(mesh), mesh.GetMTime())
+        cached = getattr(self, "_scene_distance_cache", None)
+        if cached is None or cached[0] != key:
+            cached = (key, build_mesh_signed_distance_evaluator(mesh))
+            self._scene_distance_cache = cached
+        return cached[1]
+
     def _update_diffraction_path_visuals(
         self,
         show_diffraction_detectors: bool,
@@ -4676,10 +4686,12 @@ class MainWindow(QMainWindow):
             self._remove_diffraction_path_visuals()
             return
 
+        evaluator = self._scene_distance_evaluator(self.model_world_mesh)
         incoming_path_length, incoming_segments = compute_segment_path_length(
             self.model_world_mesh,
             slit_origin,
             pivot,
+            signed_distance_evaluator=evaluator,
         )
         if not incoming_segments:
             incoming_segments = line_mesh_intersection_segments(self.model_world_mesh, slit_origin, pivot)
@@ -4699,6 +4711,7 @@ class MainWindow(QMainWindow):
                 self.model_world_mesh,
                 pivot,
                 np.asarray(geometry["center"], dtype=float),
+                signed_distance_evaluator=evaluator,
             )
             if not outgoing_segments:
                 outgoing_segments = line_mesh_intersection_segments(
@@ -4707,6 +4720,8 @@ class MainWindow(QMainWindow):
                     np.asarray(geometry["center"], dtype=float),
                 )
             display_path_length = incoming_path_length + outgoing_path_length
+            if not state_list:
+                label = label.replace(" path", " centre path (average pending)")
             if index < len(state_list) and state_list[index] is not None:
                 display_path_length = float(state_list[index]["average_length"])
             self._set_diffraction_path_visual(
@@ -6639,8 +6654,8 @@ class MainWindow(QMainWindow):
             was_blocked = self.prediction_table.blockSignals(True)
             self.prediction_table.clearSelection()
             self.prediction_table.blockSignals(was_blocked)
-        if self.auto_move_to_pivot_enabled():
-            self.move_selected_point_to_pivot(show_error=False)
+        if self.auto_move_to_pivot_enabled() and self.move_selected_point_to_pivot(show_error=False):
+            return
         self.update_scene(reset_camera=False)
 
     def on_prediction_selection_changed(self) -> None:
@@ -6648,8 +6663,8 @@ class MainWindow(QMainWindow):
             was_blocked = self.measurement_table.blockSignals(True)
             self.measurement_table.clearSelection()
             self.measurement_table.blockSignals(was_blocked)
-        if self.auto_move_to_pivot_enabled():
-            self.move_selected_prediction_point_to_pivot(show_error=False)
+        if self.auto_move_to_pivot_enabled() and self.move_selected_prediction_point_to_pivot(show_error=False):
+            return
         self.update_scene(reset_camera=False)
 
     def current_pivot_world(self) -> Tuple[float, float, float]:
@@ -6799,11 +6814,18 @@ class MainWindow(QMainWindow):
     ) -> Optional[pv.PolyData]:
         if self.model_mesh is None:
             return None
-        model_world = self.model_mesh.copy(deep=True)
         pivot = np.array(self.current_pivot_world(), dtype=float)
         rotation, translation, _source = self.current_model_to_stage_transform()
+        key = (id(self.model_mesh), self.model_mesh.GetMTime(),
+               np.asarray(rotation).tobytes(), np.asarray(translation).tobytes(),
+               np.asarray(stage_readout_local).tobytes(), float(omega_deg), pivot.tobytes())
+        cached = getattr(self, "_world_mesh_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        model_world = self.model_mesh.copy(deep=True)
         model_stage = (rotation @ self.model_mesh.points.T).T + translation
         model_world.points = stage_local_to_world(model_stage, stage_readout_local, omega_deg, pivot)
+        self._world_mesh_cache = (key, model_world)
         return model_world
 
     def stage_box_local(self) -> pv.PolyData:
@@ -6902,37 +6924,42 @@ class MainWindow(QMainWindow):
         path_values: Optional[Sequence[float]] = None,
         uamp_values: Optional[Sequence[float]] = None,
     ) -> None:
-        row = self.prediction_table.rowCount()
-        self.prediction_table.insertRow(row)
-        default_label = label if label is not None else f"G{row + 1}"
-        model_point = model_point if model_point is not None else (0.0, 0.0, 0.0)
-        stage_readout = stage_readout if stage_readout is not None else ("", "", "")
-        path_values = path_values if path_values is not None else ("", "")
-        uamp_values = uamp_values if uamp_values is not None else ("", "")
-        values = (
-            default_label,
-            model_point[0],
-            model_point[1],
-            model_point[2],
-            stage_readout[0],
-            stage_readout[1],
-            stage_readout[2],
-            path_values[0],
-            path_values[1],
-            uamp_values[0],
-            uamp_values[1],
-        )
-        for column, value in enumerate(values):
-            if column == 0:
-                display_value = value
-            elif value == "":
-                display_value = ""
-            else:
-                display_value = format_decimal(float(value))
-            item = QTableWidgetItem(str(display_value))
-            if column >= 7:
-                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-            self.prediction_table.setItem(row, column, item)
+        previous_signals = self.prediction_table.blockSignals(True)
+        try:
+            row = self.prediction_table.rowCount()
+            self.prediction_table.insertRow(row)
+            default_label = label if label is not None else f"G{row + 1}"
+            model_point = model_point if model_point is not None else (0.0, 0.0, 0.0)
+            stage_readout = stage_readout if stage_readout is not None else ("", "", "")
+            path_values = path_values if path_values is not None else ("", "")
+            uamp_values = uamp_values if uamp_values is not None else ("", "")
+            values = (
+                default_label,
+                model_point[0],
+                model_point[1],
+                model_point[2],
+                stage_readout[0],
+                stage_readout[1],
+                stage_readout[2],
+                path_values[0],
+                path_values[1],
+                uamp_values[0],
+                uamp_values[1],
+            )
+            for column, value in enumerate(values):
+                if column == 0:
+                    display_value = value
+                elif value == "":
+                    display_value = ""
+                else:
+                    display_value = format_decimal(float(value))
+                item = QTableWidgetItem(str(display_value))
+                if column >= 7:
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                self.prediction_table.setItem(row, column, item)
+        finally:
+            self.prediction_table.blockSignals(previous_signals)
+        self.update_scene(reset_camera=False)
 
     def populate_table_rows(
         self,
@@ -8506,8 +8533,13 @@ class MainWindow(QMainWindow):
         rows = sorted({index.row() for index in self.prediction_table.selectedIndexes()}, reverse=True)
         if not rows:
             return
-        for row in rows:
-            self.prediction_table.removeRow(row)
+        previous_signals = self.prediction_table.blockSignals(True)
+        try:
+            for row in rows:
+                self.prediction_table.removeRow(row)
+        finally:
+            self.prediction_table.blockSignals(previous_signals)
+        self.update_scene(reset_camera=False)
 
     def clear_prediction_generated_values(self, rows=None) -> None:
         table = getattr(self, "prediction_table", None)
@@ -8531,6 +8563,50 @@ class MainWindow(QMainWindow):
             table.blockSignals(was_blocked)
 
     def generate_prediction_outputs(self) -> None:
+        if getattr(self, "_prediction_job", None) is not None:
+            return
+        if self.prediction_table.rowCount() == 0 or self.model_mesh is None:
+            self.show_error("No prediction input", "Load a sample mesh and prediction rows first.")
+            return
+        if hasattr(self, "_live_path_task"):
+            self._live_path_task.cancel()
+        self._prediction_progress = QProgressDialog(
+            "Calculating prediction paths…", "Cancel", 0, self.prediction_table.rowCount(), self
+        )
+        self._prediction_progress.setWindowModality(Qt.WindowModal)
+        self._prediction_progress.setMinimumDuration(0)
+        self._prediction_progress.setAutoClose(False)
+        self._prediction_job = SceneTask(self, cache_size=0)
+        self._prediction_job.finished.connect(self._finish_prediction_job)
+        self._prediction_job.failed.connect(self._prediction_job_failed)
+        self._prediction_progress.canceled.connect(self._cancel_prediction_job)
+        self._prediction_progress.show()
+        self._prediction_job.request(object(), self._iter_generate_prediction_outputs)
+
+    def _finish_prediction_job(self, *_args):
+        job = self._prediction_job
+        self._prediction_job = None
+        self._prediction_progress.close()
+        job.deleteLater()
+        if not getattr(self, "_closing_scene", False):
+            self.update_scene(reset_camera=False)
+
+    def _prediction_job_failed(self, _key, message):
+        self._finish_prediction_job()
+        self.show_error("Generate prediction outputs failed", message)
+
+    def _cancel_prediction_job(self):
+        job = self._prediction_job
+        if job is not None:
+            job.cancel()
+            self._prediction_job = None
+            self._prediction_progress.close()
+            job.deleteLater()
+            self.statusBar().showMessage("Prediction calculation cancelled; existing outputs retained.", 5000)
+            if not getattr(self, "_closing_scene", False):
+                self.update_scene(reset_camera=False)
+
+    def _iter_generate_prediction_outputs(self):
         if self.prediction_table.rowCount() == 0:
             self.clear_prediction_generated_values()
             self.show_error("No prediction rows", "Add one or more prediction rows first.")
@@ -8553,6 +8629,10 @@ class MainWindow(QMainWindow):
             calculated_rows = []
 
             for row in range(self.prediction_table.rowCount()):
+                self._prediction_progress.setValue(row)
+                if self._prediction_progress.wasCanceled():
+                    return
+                yield
                 model_values = []
                 for column in range(1, 4):
                     item = self.prediction_table.item(row, column)
@@ -8565,7 +8645,7 @@ class MainWindow(QMainWindow):
                     raise ValueError(f"Prediction row {row + 1} has non-finite model coordinates.")
 
                 stage_readout = -((rotation @ model_point) + translation)
-                bank_1_state, bank_2_state = self.compute_diffraction_bank_states_for_pose(
+                bank_1_state, bank_2_state = yield from self._iter_diffraction_bank_states_for_pose(
                     stage_readout,
                     omega_deg,
                 )
@@ -8917,26 +8997,30 @@ class MainWindow(QMainWindow):
         )
         self.update_scene(reset_camera=False)
 
-    def move_selected_point_to_pivot(self, show_error: bool = True) -> None:
+    def move_selected_point_to_pivot(self, show_error: bool = True) -> bool:
         try:
             measurement = self.selected_measurement()
             if measurement is None:
                 raise ValueError("Select a measurement row first.")
             self.move_model_point_to_pivot(np.array(measurement.model_point, dtype=float), measurement.label)
+            return True
         except Exception as exc:
             if show_error:
                 self.show_error("Move to pivot failed", str(exc))
+        return False
 
-    def move_selected_prediction_point_to_pivot(self, show_error: bool = True) -> None:
+    def move_selected_prediction_point_to_pivot(self, show_error: bool = True) -> bool:
         try:
             prediction_row = self.selected_prediction_row(strict=True)
             if prediction_row is None:
                 raise ValueError("Select a prediction row first.")
             label, model_point = prediction_row
             self.move_model_point_to_pivot(model_point, label)
+            return True
         except Exception as exc:
             if show_error:
                 self.show_error("Move to pivot failed", str(exc))
+        return False
 
     def infer_measurement_rows_without_fit(self):
         rows = []
@@ -9049,15 +9133,24 @@ class MainWindow(QMainWindow):
         )
         return horizontal_angles_deg, vertical_angles_deg
 
-    def compute_diffraction_bank_states_for_pose(
+    def compute_diffraction_bank_states_for_pose(self, stage_readout_local, omega_deg):
+        calculation = self._iter_diffraction_bank_states_for_pose(stage_readout_local, omega_deg)
+        while True:
+            try:
+                next(calculation)
+            except StopIteration as result:
+                return result.value
+
+    def _iter_diffraction_bank_states_for_pose(
         self,
         stage_readout_local: np.ndarray,
         omega_deg: float,
-    ) -> Tuple[dict, dict]:
+    ) -> Generator[None, None, Tuple[dict, dict]]:
         model_world = self.build_model_world_mesh_for_pose(stage_readout_local, omega_deg)
         if model_world is None or model_world.n_points == 0:
             raise ValueError("Load a sample mesh before computing the diffraction map.")
 
+        yield  # Return to Qt before building spatial locators.
         pivot = np.array(self.current_pivot_world(), dtype=float)
         signed_distance_evaluator = build_mesh_signed_distance_evaluator(model_world)
         horizontal_angles_deg, vertical_angles_deg = self.diffraction_angle_axes()
@@ -9069,7 +9162,7 @@ class MainWindow(QMainWindow):
             "z": float(stage_readout_local[2]),
             "omega": float(omega_deg),
         }
-        bank_1_state = self._compute_single_diffraction_bank_map(
+        bank_1_state = (yield from self._iter_single_diffraction_bank_map(
             model_world,
             pivot,
             self.current_diffraction_bank_1_geometry(),
@@ -9078,8 +9171,8 @@ class MainWindow(QMainWindow):
             incoming_path_length,
             stage_pose_info,
             signed_distance_evaluator,
-        )
-        bank_2_state = self._compute_single_diffraction_bank_map(
+        ))
+        bank_2_state = (yield from self._iter_single_diffraction_bank_map(
             model_world,
             pivot,
             self.current_diffraction_bank_2_geometry(),
@@ -9088,10 +9181,18 @@ class MainWindow(QMainWindow):
             incoming_path_length,
             stage_pose_info,
             signed_distance_evaluator,
-        )
+        ))
         return bank_1_state, bank_2_state
 
-    def _compute_single_diffraction_bank_map(
+    def _compute_single_diffraction_bank_map(self, *args, **kwargs):
+        calculation = self._iter_single_diffraction_bank_map(*args, **kwargs)
+        while True:
+            try:
+                next(calculation)
+            except StopIteration as result:
+                return result.value
+
+    def _iter_single_diffraction_bank_map(
         self,
         model_world: pv.PolyData,
         pivot: np.ndarray,
@@ -9101,7 +9202,7 @@ class MainWindow(QMainWindow):
         incoming_path_length: float,
         stage_pose_info: dict,
         signed_distance_evaluator: Callable[[np.ndarray], float],
-    ) -> dict:
+    ) -> Generator[None, None, dict]:
         center_direction = normalized(detector_geometry["center"] - pivot)
         right = detector_geometry["right"]
         up = detector_geometry["up"]
@@ -9136,6 +9237,9 @@ class MainWindow(QMainWindow):
                     collect_segments=False,
                 )
                 path_map[h_index, v_index] += path_length
+                # Bound work between event-loop turns, including on large STL meshes.
+                if (h_index * len(vertical_scales) + v_index) % 4 == 3:
+                    yield
 
         detector_map_mesh = pv.StructuredGrid(
             detector_points[..., 0],
@@ -9276,6 +9380,11 @@ class MainWindow(QMainWindow):
             setattr(self, attr_name, existing)
             self.plotter.add_mesh(existing, name=actor_name, render=False, reset_camera=False, **kwargs)
         else:
+            if attr_name == "model_world_mesh":
+                key = (id(mesh), mesh.GetMTime())
+                if key == getattr(self, "_display_model_key", None):
+                    return
+                self._display_model_key = key
             existing.deep_copy(mesh)
 
     def ensure_scene_initialized(self) -> None:
@@ -9510,6 +9619,22 @@ class MainWindow(QMainWindow):
             self.plotter.enable_trackball_style()
         self.interaction_mode = mode
         self.sync_interaction_button_states()
+
+    def closeEvent(self, event):
+        self._closing_scene = True
+        if hasattr(self, "_live_path_task"):
+            self._live_path_task.cancel()
+        if getattr(self, "_prediction_job", None) is not None:
+            self._cancel_prediction_job()
+        super().closeEvent(event)
+
+    def _on_live_paths_ready(self, key, result):
+        if key == getattr(self, "_live_path_key", None):
+            self.update_scene(reset_camera=False)
+
+    def _on_live_paths_failed(self, key, message):
+        if key == getattr(self, "_live_path_key", None):
+            self.statusBar().showMessage(f"Path average unavailable: {message}", 5000)
 
     def update_scene(self, reset_camera: bool = False) -> None:
         if not self.enable_3d or self.plotter is None:
@@ -10226,6 +10351,9 @@ class MainWindow(QMainWindow):
 
         prediction_rows = self.prediction_rows_from_table()
         if prediction_rows and self.show_prediction_points_checkbox.isChecked():
+            self.show_prediction_points_checkbox.setToolTip(
+                "All prediction points are shown. For more than 50 points, only the selected point is labelled."
+            )
             label_font_size = self.viewer_font_size(gui_like_label_font_size(self))
             rotation, translation, _source = self.current_model_to_stage_transform()
             prediction_model_points = np.array([row[1] for row in prediction_rows], dtype=float)
@@ -10246,28 +10374,35 @@ class MainWindow(QMainWindow):
                 point_size=11,
                 color="#14b8a6",
             )
-            self.plotter.remove_actor("prediction_labels", render=False)
-            self.plotter.add_point_labels(
-                self.prediction_points_mesh,
-                "labels",
-                font_size=label_font_size,
-                shape=None,
-                point_color="#14b8a6",
-                text_color="black",
-                always_visible=True,
-                name="prediction_labels",
-                render=False,
-            )
+            if len(prediction_rows) > 50:
+                selected = self.selected_prediction_row()
+                labels = [] if selected is None else [selected[0]]
+                if selected is None:
+                    label_points = np.empty((0, 3))
+                else:
+                    label_stage = (rotation @ selected[1]) + translation
+                    label_points = stage_local_to_world(np.asarray([label_stage]), stage_readout_local, omega_deg, pivot)
+            else:
+                labels = [row[0] for row in prediction_rows]
+                label_points = prediction_world_points
+            label_key = (tuple(labels), label_points.tobytes(), label_font_size)
+            if label_key != getattr(self, "_prediction_label_key", None):
+                self.plotter.remove_actor("prediction_labels", render=False)
+                if labels:
+                    self.plotter.add_point_labels(
+                        label_points, labels, font_size=label_font_size,
+                        shape=None, show_points=False, text_color="black",
+                        always_visible=True, name="prediction_labels", render=False,
+                    )
+                self._prediction_label_key = label_key
         else:
             self.set_or_add_mesh(
-                "prediction_points_mesh",
-                pv.PolyData(np.empty((0, 3), dtype=float)),
-                "prediction_points",
-                render_points_as_spheres=True,
-                point_size=11,
-                color="#14b8a6",
+                "prediction_points_mesh", pv.PolyData(np.empty((0, 3))),
+                "prediction_points", render_points_as_spheres=True,
+                point_size=11, color="#14b8a6",
             )
             self.plotter.remove_actor("prediction_labels", render=False)
+            self._prediction_label_key = None
 
         selected_point_for_line = None
         if self.show_feature_points_checkbox.isChecked():
@@ -10408,8 +10543,8 @@ class MainWindow(QMainWindow):
             self.scene_scale() * 2.5,
         )
         beam_inside_segments: List[Tuple[np.ndarray, np.ndarray]] = []
-        if self.model_world_mesh is not None and self.model_world_mesh.n_points > 0:
-            signed_distance_evaluator = build_mesh_signed_distance_evaluator(self.model_world_mesh)
+        if show_path_lengths and self.model_world_mesh is not None and self.model_world_mesh.n_points > 0:
+            signed_distance_evaluator = self._scene_distance_evaluator(self.model_world_mesh)
             _beam_path_length, beam_inside_segments = compute_segment_path_length(
                 self.model_world_mesh,
                 slit_origin,
@@ -10430,18 +10565,30 @@ class MainWindow(QMainWindow):
             self.beam_inside_mesh = None
 
         live_diffraction_bank_states = None
-        if (
-            show_path_lengths
-            and self.model_world_mesh is not None
-            and self.model_world_mesh.n_points > 0
-        ):
-            try:
-                live_diffraction_bank_states = self.compute_diffraction_bank_states_for_pose(
-                    stage_readout_local,
-                    omega_deg,
-                )
-            except Exception:
-                live_diffraction_bank_states = None
+        if (show_path_lengths and model_world is not None and model_world.n_points > 0
+                and getattr(self, "_prediction_job", None) is None):
+            if not hasattr(self, "_live_path_task"):
+                self._live_path_task = SceneTask(self)
+                self._live_path_task.finished.connect(self._on_live_paths_ready)
+                self._live_path_task.failed.connect(self._on_live_paths_failed)
+            angles = self.diffraction_angle_axes()
+            geometry_key = tuple(
+                (np.asarray(geometry["center"]).tobytes(),
+                 np.asarray(geometry["normal"]).tobytes(),
+                 np.asarray(geometry["right"]).tobytes(),
+                 np.asarray(geometry["up"]).tobytes(),
+                 float(geometry["width"]), float(geometry["height"]))
+                for geometry in (diffraction_bank_1_geometry, diffraction_bank_2_geometry)
+            )
+            key = (self._world_mesh_cache[0], slit_origin.tobytes(), geometry_key,
+                   tuple(np.asarray(axis).tobytes() for axis in angles))
+            self._live_path_key = key
+            live_diffraction_bank_states = self._live_path_task.request(
+                key, lambda: self._iter_diffraction_bank_states_for_pose(stage_readout_local.copy(), omega_deg)
+            )
+        elif hasattr(self, "_live_path_task"):
+            self._live_path_key = None
+            self._live_path_task.cancel()
         self._update_diffraction_path_visuals(
             show_path_lengths,
             pivot,
