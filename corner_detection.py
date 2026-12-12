@@ -46,7 +46,7 @@ def _rdp_indices(points: np.ndarray, tolerance: float) -> list[int]:
 
 
 def _closed_rdp_indices(points: np.ndarray, tolerance: float) -> list[int]:
-    """Simplify a closed convex polyline while preserving its cyclic order."""
+    """Simplify a closed polyline while preserving its cyclic order."""
     if len(points) <= 3:
         return list(range(len(points)))
 
@@ -131,6 +131,54 @@ def _plate_outline_corners(
     return np.asarray(surface.points[candidate_hull_indices], dtype=float).copy()
 
 
+def _parallel_cap_axis(surface: pv.PolyData, suggestion) -> Optional[np.ndarray]:
+    """Find paired planar end faces, independently of the shape classifier.
+
+    Area weighting prevents dense scan noise from outvoting large planar faces.
+    Require concentrated support at both ends, including small strip end faces,
+    rather than choosing a curved side or collapsing a plate to its silhouette.
+    """
+    if suggestion is None:
+        return None
+    triangles = surface.points[triangulated_faces(surface)]
+    cross = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    weights = np.linalg.norm(cross, axis=1)
+    valid = np.isfinite(weights) & (weights > 1e-12)
+    if not np.any(valid):
+        return None
+    normals = cross[valid] / weights[valid, None]
+    weights = weights[valid]
+    centers = triangles[valid].mean(axis=1)
+    total = float(weights.sum())
+    axes = (suggestion.plane_normal, suggestion.in_plane_axis,
+            np.cross(suggestion.plane_normal, suggestion.in_plane_axis))
+    best_axis = None
+    best_support = 0.05
+    for direction in axes:
+        axis = np.asarray(direction, dtype=float)
+        axis = axis / np.linalg.norm(axis)
+        coordinates = surface.points @ axis
+        lower, upper = float(coordinates.min()), float(coordinates.max())
+        tolerance = (upper - lower) * 0.03
+        if tolerance <= 1e-12:
+            continue
+        parallel = np.abs(normals @ axis) >= np.cos(np.deg2rad(15.0))
+        positions = centers @ axis
+        low_support = float(weights[parallel & (positions <= lower + tolerance)].sum()) / total
+        high_support = float(weights[parallel & (positions >= upper - tolerance)].sum()) / total
+        support = low_support + high_support
+        parallel_support = float(weights[parallel].sum()) / total
+        # Bent strips have small planar ends. Require concentration at *both*
+        # ends instead of a large fraction of the entire model's surface area.
+        # Curved tube sides may align with an axis locally, but that support is
+        # spread through the body and must not masquerade as planar caps.
+        concentration = support / max(parallel_support, 1e-12)
+        if (min(low_support, high_support) >= 0.025
+                and concentration >= 0.80 and support > best_support):
+            best_axis, best_support = axis.copy(), support
+    return best_axis
+
+
 def _slice_perimeter_corners(
     surface: pv.PolyData,
     suggestion,
@@ -144,7 +192,13 @@ def _slice_perimeter_corners(
     if suggestion is None or int(surface.n_open_edges) > 0:
         return None
 
-    if suggestion.profile == "plate":
+    cap_axis = _parallel_cap_axis(surface, suggestion)
+    if cap_axis is not None:
+        axis = cap_axis
+        # Persistent section turns supply the evidence for a corner. Rounded
+        # scan vertices need not individually touch three sharp face planes.
+        require_three_surface_directions = False
+    elif suggestion.profile == "plate":
         axis = np.asarray(suggestion.plane_normal, dtype=float)
         require_three_surface_directions = False
     else:
@@ -279,7 +333,9 @@ def _slice_perimeter_corners(
                     group["projected"] = np.mean(group["projected_samples"], axis=0)
 
         for group in groups:
-            if len(group["levels"]) < 2:
+            # Two very shallow sections can repeat the same scan blemish.
+            # A third supporting section rejects these short-lived features.
+            if len(group["levels"]) < 3:
                 continue
             target = np.mean(np.asarray(group["extended"], dtype=float), axis=0)
             nearest_distance, nearest_id = locator.query(target)
@@ -311,7 +367,10 @@ def detect_surface_corners(
 ) -> np.ndarray:
     """Return persistent sharp corners on model-end section perimeters.
 
-    Watertight models are sliced near both ends of a shape-specific axis. The
+    Watertight models are sliced near both ends of a shape-specific axis. Broad
+    parallel end faces override a misleading tube/long-axis classification;
+    persistent perimeter turns then support rounded or noisy scan corners
+    without requiring three sharp planes at a single vertex. The
     largest closed perimeter is simplified, and only turns that persist across
     multiple nearby slices are kept. Candidates are snapped back to vertices
     on the original surface. Open or incomplete meshes use the plate-outline

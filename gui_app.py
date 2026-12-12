@@ -4180,10 +4180,16 @@ class PointPickerPanel(QWidget):
 
     def detect_corner_candidates(
         self,
-        feature_angle_degrees: float,
-        turn_angle_degrees: float,
-        corner_scale_percent: float,
+        feature_angle_degrees: Optional[float] = None,
+        turn_angle_degrees: Optional[float] = None,
+        corner_scale_percent: Optional[float] = None,
     ) -> None:
+        if feature_angle_degrees is None:
+            feature_angle_degrees = self._corner_feature_angle_degrees
+        if turn_angle_degrees is None:
+            turn_angle_degrees = self._corner_turn_angle_degrees
+        if corner_scale_percent is None:
+            corner_scale_percent = self._corner_scale_percent
         if self.model_mesh is None or self.model_mesh.n_points == 0:
             QMessageBox.warning(self, "No mesh", "Load a mesh before detecting surface corners.")
             return
