@@ -132,11 +132,15 @@ Common controls:
 
 The prediction table is used for planned measurement points.
 
+The right end of the prediction toolbar shows **Estimated overall time** in hours: total planned UAmp divided by the **Time estimate divisor** (default 80 UAmp/hour) in Settings > Prediction time estimate. Both-bank scans use the larger bank exposure for each point because the banks collect simultaneously; a single-bank material uses its calibrated bank. The total uses the displayed planned exposures, including the 5% margin. The divisor is saved in the project, and changing it updates the estimate without recalculating predictions. If any required row exposure is missing or unavailable, the overall estimate shows a dash until valid predictions are available.
+
+
 Columns:
 
 - Label: target point name.
 - Model X/Y/Z: target point in model coordinates.
 - Stage X/Y/Z: calculated stage readout that moves the target point to the pivot.
+- Omega: the angle used for that row, between -180 and +180 degrees, shown between Stage Z and Path 1.
 - Path 1 and Path 2: calculated diffraction path lengths for the two banks.
 - UAmp1 and UAmp2: estimated exposure values for the two banks.
 
@@ -150,15 +154,27 @@ Typical prediction workflow:
 
 Generating stage readouts requires a fitted transform or enabled manual placement. Generating path lengths also requires a loaded mesh and a valid placed sample.
 
+**Path Optimisation**, beside Create scan file, is off by default. When enabled, Generate readouts, paths & UAmp compares the current Omega and its 180-degree counterpart (for example -45/135 or 45/-135) for every point. It selects one complete pose per row: paths and bank-specific exposures always belong to the same angle. For a two-bank material the objective is the larger bank exposure; a single-bank material uses its calibrated bank.
+
+If the difference between the two requirements is **1 UAmp or less**, the row retains the previous row's selected Omega. The first row retains the current Omega within that tolerance. Larger differences select the lower required exposure. The calculation adds a 5% planning margin to each bank's predicted exposure. The optimisation comparison uses those margin-adjusted values before rounding; the table and scan exposure values are then rounded up to the next 0.1 UAmp and shown with one decimal place. Saving, loading and exporting existing results do not apply the margin again. This follows table order and reduces unnecessary rotations rather than globally optimising the scan sequence.
+
+**Settings > Path calculation > Angular sampling** controls the number of directions used for each diffraction path average. Fine (1 degree) retains the original 2,494 rays across both banks per point and Omega. Balanced is the default and uses 690 rays; Fast uses 330. Preview is no longer offered. Every grid includes the centre direction and both detector limits. Path Optimisation evaluates two Omegas, doubling these counts. Sampling also applies to live path averages and diffraction maps, is stored in the project, and defaults to Balanced. Projects with a saved Fine, Balanced or Fast choice retain it. Older projects without a sampling choice, or saved with the removed Preview option, switch to Balanced and require regeneration of their prediction results.
+
+Coarser grids are approximations and can miss narrow features near edges, cutouts, or thin walls. Compare important results with Fine before finalising a scan; exposure differences depend on the material calibration, and sampling can affect angle choices near the 1 UAmp switching threshold. Changing sampling clears generated prediction results so they must be regenerated.
+
+
+Selecting a generated prediction with auto-move enabled previews its stored Omega. Scan export always uses the angle in each row, regardless of the current viewer angle. CSV and project files retain Omega. Older CSV files without Omega import their model points but require regeneration of derived values; older projects use their saved stage Omega for existing generated rows. Changing the optimisation checkbox clears derived results, as do point edits for that row and subsequent rows while optimisation is enabled. Regenerate after changing points, row order, or calculation settings.
+
+
 ## Exposure Estimates
 
 The Estimate UAmp command uses the current material, collimator, slit width, slit height, and path lengths.
 
 For built-in reference materials, the estimate uses the built-in Rietveld count-time law. For calibrated custom materials, it uses the material acquisition profile and Target uncertainty.
 
-Custom material calibrations are bank-specific. In **Setting > Manage Materials**, choose Bank 1, Bank 2, or Both banks independently. Each measurement has a Bank selector; each bank is fitted separately and has its own optional effective mu, path range, and residual. Both-bank profiles require measurements for both banks. UAmp1 uses only Bank 1's calibration and Path 1; UAmp2 uses only Bank 2's calibration and Path 2. An unavailable bank result appears as N/A with an explanation in its tooltip. Scan export requires valid exposure values only for the banks selected; Both banks requires both and uses the larger exposure.
+Custom material calibrations are bank-specific. In **Setting > Manage Materials**, choose Bank 1, Bank 2, or Both banks independently. Each measurement has optional slit distance (mm), chopper frequency (Hz), Jaw 1 size (mm), and Jaw 2 size (mm) records. Jaw sizes accept a single opening or width x height. Blank records are allowed; these fields are saved with each measurement and do not alter fitting or exposure predictions. Scroll the calibration table horizontally to reach these optional columns. Each measurement has a Bank selector; each bank is fitted separately and has its own optional effective mu, path range, and residual. Both-bank profiles require measurements for both banks. UAmp1 uses only Bank 1's calibration and Path 1; UAmp2 uses only Bank 2's calibration and Path 2. An unavailable bank result appears as N/A with an explanation in its tooltip. Scan export requires valid exposure values only for the banks selected; Both banks requires both and uses the larger exposure.
 
-In **Acquisition Estimation**, choose the bank on each row and leave exactly one numeric quantity blank. Use that bank's path length. **Required exposure for both banks** accepts two paths, a gauge volume and target uncertainty, adds a result for each bank, and reports the shared exposure needed to meet both independent targets. It uses the larger requirement, rounded up. Paths are prefilled from the selected prediction row when available.
+In **Acquisition Estimation**, choose the bank on each row and leave exactly one numeric quantity blank. Use that bank's path length. **Required exposure for both banks** accepts two paths, a gauge volume and target uncertainty, adds a result for each bank, and reports the shared exposure needed to meet both independent targets. It adds the 5% planning margin to each bank's requirement and uses the larger result, rounded up to the next 0.1 UAmp. Estimated missing exposures also include this margin. Calibration observations, fitted curves, and estimates of other missing quantities retain their original numerical values. Paths are prefilled from the selected prediction row when available.
 
 Older Bank 1/Bank 2 materials retain their assigned bank. Older profiles marked Both banks independently or Combined fit need their measurements assigned to banks and refitted before use. They remain available for review; no bank is guessed from their exposure values. Combined fit is no longer offered for new calibrations.
 

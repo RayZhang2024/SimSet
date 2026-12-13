@@ -109,11 +109,23 @@ from placement_fit import (
 from auto_realign import AutoRealignError, estimate_auto_realign, triangulated_faces
 from corner_detection import CornerDetectionError, detect_surface_corners
 from scene_tasks import SceneTask
+from prediction_summary import estimate_prediction_time
+from path_sampling import DEFAULT_PATH_SAMPLING_STEP, PATH_SAMPLING_PRESETS, diffraction_sampling_axes, sampling_ray_count
+from path_optimisation import PredictionPose, normalise_omega, omega_pair, choose_prediction_pose
+from prediction_io import (
+    PREDICTION_TABLE_HEADERS, PREDICTION_CSV_HEADERS, PREDICTION_OMEGA_COLUMN,
+    PREDICTION_PATH_COLUMNS, PREDICTION_UAMP_COLUMNS, PREDICTION_READ_ONLY_COLUMNS,
+    load_prediction_csv_rows, migrate_project_prediction_rows,
+)
 from diffraction.acquisition_widgets import (
     set_calibration_bank, set_estimation_bank, calibration_status, plot_bank_calibrations,
 )
 from diffraction.acquisition import (
     AcquisitionObservation,
+    ceil_exposure_uamp,
+    format_exposure_uamp,
+    exposure_with_margin,
+    planned_exposure_uamp,
     MaterialAcquisitionProfile,
     estimate_missing_acquisition_value,
     predict_bank_exposures,
@@ -146,19 +158,7 @@ TABLE_HEADERS = [
     "Stage Z",
 ]
 
-PREDICTION_TABLE_HEADERS = [
-    "Label",
-    "Model X",
-    "Model Y",
-    "Model Z",
-    "Stage X",
-    "Stage Y",
-    "Stage Z",
-    "Path 1",
-    "Path 2",
-    "UAmp1",
-    "UAmp2",
-]
+
 
 STRESS_TABLE_HEADERS = [
     "Run",
@@ -213,7 +213,7 @@ DIFFRACTION_BANK_1_CENTER_WORLD = np.array([0.0, 1000.0, 0.0], dtype=float)
 DIFFRACTION_BANK_2_CENTER_WORLD = np.array([0.0, -1000.0, 0.0], dtype=float)
 ANGLED_DETECTOR_HORIZONTAL_HALF_ANGLE_DEG = 14.0
 ANGLED_DETECTOR_VERTICAL_HALF_ANGLE_DEG = 21.0
-DIFFRACTION_ANGLE_INTERVAL_DEG = 1.0
+DIFFRACTION_ANGLE_INTERVAL_DEG = DEFAULT_PATH_SAMPLING_STEP
 DETECTOR_THICKNESS = 10.0
 
 
@@ -1277,14 +1277,6 @@ def format_scan_numeric(value: float, decimals: int = 3) -> str:
     return f"{float(value):.{decimals}f}"
 
 
-def ceil_exposure_uamp(value: float) -> int:
-    value = float(value)
-    nearest_integer = round(value)
-    if np.isclose(value, nearest_integer, rtol=1e-12, atol=1e-9):
-        return int(nearest_integer)
-    return int(np.ceil(value))
-
-
 def compute_lattice_strain(
     lattice_parameter: float,
     d0: float,
@@ -2173,7 +2165,7 @@ def table_to_serializable_rows(table: QTableWidget, headers: Sequence[str]) -> L
             item = table.item(row_index, column_index)
             text = "" if item is None else item.text().strip()
             if column_index != 0:
-                text = format_table_value(text)
+                text = format_exposure_uamp(text) if header in ("UAmp1", "UAmp2") else format_table_value(text)
             row_data[header] = text
             if text != "":
                 has_value = True
@@ -2199,7 +2191,7 @@ def populate_table_from_serialized_rows(
                 value = row_data.get(header, "")
                 display_value = "" if value is None else str(value)
                 if column_index != 0:
-                    display_value = format_table_value(display_value)
+                    display_value = format_exposure_uamp(display_value) if header in ("UAmp1", "UAmp2") else format_table_value(display_value)
                 item = QTableWidgetItem(display_value)
                 if column_index in read_only:
                     item.setFlags(item.flags() & ~Qt.ItemIsEditable)
@@ -4763,6 +4755,16 @@ class MainWindow(QMainWindow):
             self.controls_scroll.verticalScrollBar().setValue(0)
 
     def closeEvent(self, event) -> None:
+        # Stop calculations before finalising either viewer, while Qt still
+        # owns the native windows and their OpenGL contexts.
+        self._closing_scene = True
+        if hasattr(self, "_prediction_time_timer"):
+            self._prediction_time_timer.stop()
+        self._live_path_key = None
+        if hasattr(self, "_live_path_task"):
+            self._live_path_task.cancel()
+        if getattr(self, "_prediction_job", None) is not None:
+            self._cancel_prediction_job()
         point_picker_panel = getattr(self, "point_picker_panel", None)
         if point_picker_panel is not None:
             point_picker_panel.cleanup_plotter()
@@ -5356,6 +5358,38 @@ class MainWindow(QMainWindow):
         appearance_layout.addRow(help_label)
 
         layout.addWidget(appearance_group)
+        sampling_group = QGroupBox("Path calculation")
+        sampling_layout = QFormLayout(sampling_group)
+        self.path_sampling_combo = NoWheelComboBox()
+        self.path_sampling_combo.setObjectName("pathSampling")
+        for label, step in PATH_SAMPLING_PRESETS:
+            count = sampling_ray_count(step)
+            self.path_sampling_combo.addItem(f"{label} — {count:,} rays", step)
+        self.path_sampling_combo.setCurrentIndex(self.path_sampling_combo.findData(DEFAULT_PATH_SAMPLING_STEP))
+        self.path_sampling_combo.setToolTip(
+            "Total rays across both banks per point and Omega. Optimisation evaluates two Omegas. "
+            "Coarse grids can miss edge and cutout effects; compare with Fine before finalising a scan."
+        )
+        self.path_sampling_combo.currentIndexChanged.connect(self.on_path_sampling_changed)
+        sampling_layout.addRow("Angular sampling", self.path_sampling_combo)
+        sampling_help = QLabel(
+            "Applies to prediction paths, live averages and diffraction maps. Fine retains the original 1-degree calculation. "
+            "Faster modes are approximations. Changing sampling clears generated prediction results."
+        )
+        sampling_help.setWordWrap(True)
+        sampling_layout.addRow(sampling_help)
+        layout.addWidget(sampling_group)
+        time_group = QGroupBox("Prediction time estimate")
+        time_layout = QFormLayout(time_group)
+        self.time_estimate_divisor = NoWheelDoubleSpinBox()
+        self.time_estimate_divisor.setObjectName("timeEstimateDivisor")
+        self.time_estimate_divisor.setDecimals(3)
+        self.time_estimate_divisor.setRange(0.001, 1_000_000.0)
+        self.time_estimate_divisor.setValue(80.0)
+        self.time_estimate_divisor.setToolTip("Estimated hours = total planned UAmp / this divisor. Both banks use the larger exposure per point.")
+        self.time_estimate_divisor.valueChanged.connect(self.update_prediction_time_estimate)
+        time_layout.addRow("Time estimate divisor (UAmp/hour)", self.time_estimate_divisor)
+        layout.addWidget(time_group)
         layout.addStretch(1)
         return content
 
@@ -5363,7 +5397,7 @@ class MainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle("Settings")
         dialog.setModal(False)
-        resize_dialog_to_available_screen(dialog, 420, 220)
+        resize_dialog_to_available_screen(dialog, 520, 470)
 
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -5697,15 +5731,18 @@ class MainWindow(QMainWindow):
         measurements_group = QGroupBox("Calibration Measurements")
         measurements_layout = QVBoxLayout(measurements_group)
         measurements_layout.setContentsMargins(8, 10, 8, 8)
-        table = QTableWidget(0, 6)
+        table = QTableWidget(0, 10)
         table.setObjectName("calibrationMeasurements")
         table.setHorizontalHeaderLabels(
-            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty", "Bank"]
+            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty", "Bank", "Slit distance\n(mm, optional)", "Chopper frequency\n(Hz, optional)", "Jaw 1 size\n(mm, optional)", "Jaw 2 size\n(mm, optional)"]
         )
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         table.setAlternatingRowColors(True)
-        table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        table.horizontalHeader().setDefaultSectionSize(140)
+        table.setColumnWidth(5, 90)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         table.setMinimumHeight(120)
         measurements_layout.addWidget(table)
         left_layout.addWidget(measurements_group, stretch=1)
@@ -5744,6 +5781,17 @@ class MainWindow(QMainWindow):
             for column, value in enumerate(values):
                 table.setItem(row, column, QTableWidgetItem("" if value == "" else str(value)))
             set_calibration_bank(table, row, observation.bank if observation is not None else None, bank_combo.currentText())
+            metadata = (
+                observation.slit_distance_mm if observation is not None else None,
+                observation.chopper_frequency_hz if observation is not None else None,
+                observation.jaw_1_size_mm if observation is not None else None,
+                observation.jaw_2_size_mm if observation is not None else None,
+            )
+            for column, value in enumerate(metadata, start=6):
+                item = QTableWidgetItem("" if value is None else str(value))
+                item.setToolTip("Optional record only; not used in fitting or exposure prediction. Jaw sizes can be a single opening or width x height in mm.")
+                table.setItem(row, column, item)
+
 
         if current_profile is None:
             add_row()
@@ -5766,6 +5814,11 @@ class MainWindow(QMainWindow):
         summary_layout.addWidget(status)
         left_layout.addWidget(summary_group)
 
+        def optional_record(row, column, numeric=False):
+            item = table.item(row, column)
+            text = item.text().strip() if item is not None else ""
+            return (float(text) if numeric else text) if text else None
+
         def build_profile_from_table() -> MaterialAcquisitionProfile:
             observations = []
             for row in range(table.rowCount()):
@@ -5786,6 +5839,10 @@ class MainWindow(QMainWindow):
                             exposure_uamp=float(texts[3]),
                             uncertainty=float(texts[4]),
                             bank=table.cellWidget(row, 5).currentData(),
+                            slit_distance_mm=optional_record(row, 6, numeric=True),
+                            chopper_frequency_hz=optional_record(row, 7, numeric=True),
+                            jaw_1_size_mm=optional_record(row, 8),
+                            jaw_2_size_mm=optional_record(row, 9),
                         )
                     )
                 except ValueError as exc:
@@ -6123,8 +6180,8 @@ class MainWindow(QMainWindow):
                     if item is None:
                         item = QTableWidgetItem()
                         table.setItem(row, column, item)
-                    item.setText(format_trimmed_decimal(value, decimals=6))
-                    messages.append(f"Row {row + 1} (Bank {table.cellWidget(row, 5).currentData()}): estimated {table.horizontalHeaderItem(column).text()} = {format_trimmed_decimal(value, decimals=6)}")
+                    item.setText(format_exposure_uamp(planned_exposure_uamp(value)) if missing_name == "exposure_uamp" else format_trimmed_decimal(value, decimals=6))
+                    messages.append(f"Row {row + 1} (Bank {table.cellWidget(row, 5).currentData()}): estimated {table.horizontalHeaderItem(column).text()} = {item.text()}")
             finally:
                 table.blockSignals(previous_state)
             status.setPlainText("\n".join(messages) if messages else "No rows to estimate.")
@@ -6147,7 +6204,7 @@ class MainWindow(QMainWindow):
             form_layout = QFormLayout(inputs)
             prediction_row = self.selected_prediction_index()
             paths = []
-            for column in (7, 8):
+            for column in PREDICTION_PATH_COLUMNS:
                 item = self.prediction_table.item(prediction_row, column) if prediction_row is not None else None
                 paths.append(item.text() if item is not None else "")
             fields = [QLineEdit(paths[0]), QLineEdit(paths[1]),
@@ -6175,10 +6232,10 @@ class MainWindow(QMainWindow):
                 add_row()
                 row = table.rowCount()-1
                 for column, value in enumerate((f"Both banks / Bank {bank}",volume,path,exposure,target)):
-                    table.item(row,column).setText(str(value))
+                    table.item(row,column).setText(format_exposure_uamp(planned_exposure_uamp(value)) if column == 3 else str(value))
                 set_estimation_bank(table, row, profile, bank)
             controlling = "both banks" if np.isclose(exposures[0], exposures[1]) else f"Bank {1 if exposures[0] > exposures[1] else 2}"
-            status.setPlainText(f"Bank 1: {exposures[0]:.6g} uAmp; Bank 2: {exposures[1]:.6g} uAmp. Shared exposure: {ceil_exposure_uamp(shared)} uAmp (rounded up), controlled by {controlling}.")
+            status.setPlainText(f"Bank 1: {planned_exposure_uamp(exposures[0]):.1f} uAmp; Bank 2: {planned_exposure_uamp(exposures[1]):.1f} uAmp. Shared exposure: {planned_exposure_uamp(shared):.1f} uAmp (includes 5% margin, rounded up to 0.1 UAmp), controlled by {controlling}.")
 
         material_combo.currentTextChanged.connect(lambda _text: refresh_estimation_banks())
         button_row = QHBoxLayout()
@@ -6527,8 +6584,30 @@ class MainWindow(QMainWindow):
         layout.addWidget(save_csv_button)
         layout.addWidget(generate_outputs_button)
         layout.addWidget(create_scan_file_button)
+        self.path_optimisation_checkbox = QCheckBox("Path Optimisation")
+        self.path_optimisation_checkbox.setObjectName("pathOptimisation")
+        self.path_optimisation_checkbox.setToolTip(
+            "Compare current Omega with its 180-degree counterpart in row order. "
+            "Minimise shared UAmp (or the calibrated bank), including a 5% margin; within 1 UAmp keep the previous row's angle. "
+            "Regenerate predictions after changing this option."
+        )
+        self.path_optimisation_checkbox.toggled.connect(lambda _checked: self.clear_prediction_generated_values())
+        layout.addWidget(self.path_optimisation_checkbox)
         layout.addStretch(1)
-        return self._wrap_toolbar_for_narrow_panel(toolbar)
+        self.prediction_time_label = QLabel("Estimated overall time: 0.00 h")
+        self.prediction_time_label.setObjectName("predictionTimeEstimate")
+        self.prediction_time_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.prediction_time_label.setContentsMargins(8, 0, 8, 0)
+        self._prediction_time_timer = QTimer(self)
+        self._prediction_time_timer.setSingleShot(True)
+        self._prediction_time_timer.setInterval(0)
+        self._prediction_time_timer.timeout.connect(self.update_prediction_time_estimate)
+        bar = QWidget()
+        bar_layout = QHBoxLayout(bar)
+        bar_layout.setContentsMargins(0, 0, 0, 0)
+        bar_layout.addWidget(self._wrap_toolbar_for_narrow_panel(toolbar), stretch=1)
+        bar_layout.addWidget(self.prediction_time_label)
+        return bar
 
     def _build_prediction_section(self) -> QWidget:
         section = QWidget()
@@ -6582,10 +6661,19 @@ class MainWindow(QMainWindow):
         header = table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.Interactive)
         header.setStretchLastSection(False)
-        table.read_only_columns = {7, 8, 9, 10}
-        table.after_paste = lambda: self.update_scene(reset_camera=False)
+        table.read_only_columns = set(PREDICTION_READ_ONLY_COLUMNS)
+        table.after_paste = self.on_prediction_pasted
         table.itemSelectionChanged.connect(self.on_prediction_selection_changed)
         table.itemChanged.connect(self.on_prediction_item_changed)
+        table.model().dataChanged.connect(
+            lambda first, last, *_roles: self.schedule_prediction_time_estimate()
+            if first.column() <= PREDICTION_UAMP_COLUMNS[-1] and last.column() >= PREDICTION_UAMP_COLUMNS[0] else None
+        )
+        table.model().rowsInserted.connect(self.schedule_prediction_time_estimate)
+        table.model().rowsRemoved.connect(self.schedule_prediction_time_estimate)
+        table.model().modelReset.connect(self.schedule_prediction_time_estimate)
+        self.count_time_material.currentTextChanged.connect(self.schedule_prediction_time_estimate)
+
         return table
 
     def _build_report_box(self) -> QPlainTextEdit:
@@ -6915,6 +7003,7 @@ class MainWindow(QMainWindow):
         stage_readout: Optional[Sequence[float]] = None,
         path_values: Optional[Sequence[float]] = None,
         uamp_values: Optional[Sequence[float]] = None,
+        omega: Optional[float] = None,
     ) -> None:
         previous_signals = self.prediction_table.blockSignals(True)
         try:
@@ -6933,6 +7022,7 @@ class MainWindow(QMainWindow):
                 stage_readout[0],
                 stage_readout[1],
                 stage_readout[2],
+                "" if omega is None else normalise_omega(omega),
                 path_values[0],
                 path_values[1],
                 uamp_values[0],
@@ -6944,7 +7034,7 @@ class MainWindow(QMainWindow):
                 elif value == "":
                     display_value = ""
                 else:
-                    display_value = format_decimal(float(value))
+                    display_value = format_exposure_uamp(value) if column in PREDICTION_UAMP_COLUMNS else format_decimal(float(value))
                 item = QTableWidgetItem(str(display_value))
                 if column >= 7:
                     item.setFlags(item.flags() & ~Qt.ItemIsEditable)
@@ -6994,12 +7084,44 @@ class MainWindow(QMainWindow):
         item.setText(normalized)
         self.measurement_table.blockSignals(was_blocked)
 
+    def schedule_prediction_time_estimate(self, *_args):
+        timer = getattr(self, "_prediction_time_timer", None)
+        if timer is not None and not getattr(self, "_closing_scene", False) and not timer.isActive():
+            timer.start()
+
+    def update_prediction_time_estimate(self, *_args):
+        if getattr(self, "_closing_scene", False):
+            return
+        table = getattr(self, "prediction_table", None)
+        label = getattr(self, "prediction_time_label", None)
+        if table is None or label is None:
+            return
+        divisor_widget = getattr(self, "time_estimate_divisor", None)
+        divisor = divisor_widget.value() if divisor_widget is not None else 80.0
+        profile = self.custom_acquisition_profiles.get(self.count_time_material.currentText())
+        banks = profile.available_banks if profile is not None else (1,2)
+        rows = (tuple(table.item(row, column).text() if table.item(row, column) is not None else ""
+                      for column in PREDICTION_UAMP_COLUMNS) for row in range(table.rowCount()))
+        result = estimate_prediction_time(rows, divisor, banks)
+        if result.hours is None:
+            label.setText("Estimated overall time: — h")
+            label.setToolTip(f"{result.incomplete_rows} row(s) need valid exposures for the calibrated banks. Generate predictions to estimate the full scan time.")
+        else:
+            label.setText(f"Estimated overall time: {result.hours:.2f} h")
+            basis = "larger bank exposure per point" if len(banks)==2 else f"Bank {banks[0]} exposure per point" if banks else "no rows"
+            label.setToolTip(f"{result.total_uamp:.1f} total UAmp / {divisor:g} UAmp/hour = {result.hours:.2f} h; {basis}. Uses the planned exposures already including the 5% margin.")
+
+    def on_prediction_pasted(self):
+        self.clear_prediction_generated_values()
+        self.update_scene(reset_camera=False)
+
     def on_prediction_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() == 0:
             self.update_scene(reset_camera=False)
             return
         if item.column() in {1, 2, 3}:
-            self.clear_prediction_generated_values(rows=(item.row(),))
+            rows = range(item.row(), self.prediction_table.rowCount()) if self.path_optimisation_checkbox.isChecked() else (item.row(),)
+            self.clear_prediction_generated_values(rows=rows)
         text = item.text().strip()
         if text == "":
             self.update_scene(reset_camera=False)
@@ -7885,6 +8007,9 @@ class MainWindow(QMainWindow):
                 "collimator": self.collimator.currentText(),
                 "count_time_material": self.count_time_material.currentText(),
                 "target_uncertainty": self.target_uncertainty.value(),
+                "path_optimisation": self.path_optimisation_checkbox.isChecked(),
+                "path_sampling_step_deg": self.path_sampling_step(),
+                "time_estimate_divisor": self.time_estimate_divisor.value(),
             },
             "acquisition_profiles": [
                 profile.to_dict()
@@ -8008,6 +8133,7 @@ class MainWindow(QMainWindow):
         view = payload.get("view", {})
 
         spin_box_values = (
+            (self.time_estimate_divisor, setup.get("time_estimate_divisor", 80.0)),
             (self.pivot_x, setup.get("pivot_x")),
             (self.pivot_y, setup.get("pivot_y")),
             (self.pivot_z, setup.get("pivot_z")),
@@ -8098,7 +8224,18 @@ class MainWindow(QMainWindow):
             for combo, previous_state in combo_states:
                 combo.blockSignals(previous_state)
 
+        saved_sampling_step = setup.get("path_sampling_step_deg")
+        sampling_migrated = saved_sampling_step is None or float(saved_sampling_step) == 4.0
+        sampling_step = DEFAULT_PATH_SAMPLING_STEP if sampling_migrated else float(saved_sampling_step)
+        sampling_index = self.path_sampling_combo.findData(sampling_step)
+        if sampling_index < 0:
+            raise ValueError("Unsupported path sampling interval in project.")
+        previous_sampling_signals = self.path_sampling_combo.blockSignals(True)
+        self.path_sampling_combo.setCurrentIndex(sampling_index)
+        self.path_sampling_combo.blockSignals(previous_sampling_signals)
+
         checkbox_values = (
+            (self.path_optimisation_checkbox, setup.get("path_optimisation", False)),
             (self.auto_move_to_pivot_action, view.get("auto_move_to_pivot")),
             (self.parallel_projection_checkbox, view.get("parallel_projection_enabled")),
             (self.show_stage_checkbox, view.get("show_stage")),
@@ -8130,9 +8267,12 @@ class MainWindow(QMainWindow):
         populate_table_from_serialized_rows(
             self.prediction_table,
             PREDICTION_TABLE_HEADERS,
-            payload.get("predictions", []),
-            read_only_columns=(7, 8, 9, 10),
+            migrate_project_prediction_rows(payload.get("predictions", []), payload.get("stage_pose", {}).get("omega", 0.0)),
+            read_only_columns=PREDICTION_READ_ONLY_COLUMNS,
         )
+        if sampling_migrated:
+            self.clear_prediction_generated_values()
+
 
         if loaded_mesh is None:
             self.model_mesh = None
@@ -8212,7 +8352,8 @@ class MainWindow(QMainWindow):
         if self.main_tabs is not None:
             active_tab = int(view.get("active_tab", 0))
             self.main_tabs.setCurrentIndex(max(0, min(active_tab, self.main_tabs.count() - 1)))
-        self.statusBar().showMessage(f"Loaded project {path.name}", 5000)
+        migration_note = "; sampling set to Balanced — regenerate predictions" if sampling_migrated else ""
+        self.statusBar().showMessage(f"Loaded project {path.name}{migration_note}", 5000)
 
     def load_csv(self, path: Path) -> None:
         table_rows = []
@@ -8296,40 +8437,7 @@ class MainWindow(QMainWindow):
             self.show_error("Failed to save CSV", str(exc))
 
     def load_prediction_csv(self, path: Path) -> None:
-        table_rows = []
-        with path.open("r", newline="", encoding="utf-8-sig") as handle:
-            reader = csv.DictReader(handle)
-            if reader.fieldnames is None:
-                raise ValueError(f"{path.name} does not contain a CSV header.")
-            normalized_fieldnames = {name.strip().lower(): name for name in reader.fieldnames}
-            required = ("model_x", "model_y", "model_z")
-            missing = [name for name in required if name not in normalized_fieldnames]
-            if missing:
-                raise ValueError(f"{path.name} is missing required columns: {', '.join(missing)}")
-            label_key = normalized_fieldnames.get("label")
-            model_keys = [normalized_fieldnames[name] for name in required]
-            for row_index, row in enumerate(reader):
-                label = row[label_key].strip() if label_key and row.get(label_key) is not None else f"G{row_index + 1}"
-                model_values = []
-                for key in model_keys:
-                    value = row.get(key, "")
-                    if value is None or value.strip() == "":
-                        raise ValueError(f"Row {row_index + 2} is missing a model coordinate.")
-                    model_values.append(round_decimal(value))
-                table_rows.append(
-                    (
-                        label,
-                        *(format_decimal(value) for value in model_values),
-                        "",
-                        "",
-                        "",
-                        "",
-                        "",
-                        "",
-                        "",
-                    )
-                )
-
+        table_rows = load_prediction_csv_rows(path, format_decimal)
         self.populate_table_rows(self.prediction_table, table_rows, self.prediction_table.read_only_columns)
         self.statusBar().showMessage(f"Loaded prediction points from {path.name}", 5000)
         self.update_scene(reset_camera=False)
@@ -8360,28 +8468,14 @@ class MainWindow(QMainWindow):
         try:
             with Path(path_str).open("w", newline="", encoding="utf-8") as handle:
                 writer = csv.writer(handle)
-                writer.writerow(
-                    [
-                        "label",
-                        "model_x",
-                        "model_y",
-                        "model_z",
-                        "stage_x",
-                        "stage_y",
-                        "stage_z",
-                        "path_1",
-                        "path_2",
-                        "uamp1",
-                        "uamp2",
-                    ]
-                )
+                writer.writerow(PREDICTION_CSV_HEADERS)
                 for row in range(self.prediction_table.rowCount()):
                     values = []
                     for column in range(self.prediction_table.columnCount()):
                         item = self.prediction_table.item(row, column)
                         text = "" if item is None else item.text().strip()
                         if column != 0:
-                            text = format_table_value(text)
+                            text = format_exposure_uamp(text) if column in PREDICTION_UAMP_COLUMNS else format_table_value(text)
                         values.append(text)
                     if not any(values):
                         continue
@@ -8531,6 +8625,8 @@ class MainWindow(QMainWindow):
                 self.prediction_table.removeRow(row)
         finally:
             self.prediction_table.blockSignals(previous_signals)
+        if self.path_optimisation_checkbox.isChecked():
+            self.clear_prediction_generated_values()
         self.update_scene(reset_camera=False)
 
     def clear_prediction_generated_values(self, rows=None) -> None:
@@ -8609,7 +8705,10 @@ class MainWindow(QMainWindow):
                 raise ValueError("Load a sample mesh before generating paths and UAmp.")
 
             rotation, translation, placement_source = self.current_model_to_stage_transform()
-            omega_deg = float(self.pose_omega.value())
+            omega_deg = normalise_omega(self.pose_omega.value())
+            optimise = self.path_optimisation_checkbox.isChecked()
+            angles = omega_pair(omega_deg) if optimise else (omega_deg,)
+            previous_omega = omega_deg
             gauge_volume_mm3 = (
                 self.slit_width.value()
                 * self.slit_height.value()
@@ -8618,6 +8717,9 @@ class MainWindow(QMainWindow):
             count_time_material = self.count_time_material.currentText()
             custom_profile = self.custom_acquisition_profiles.get(count_time_material)
             target_uncertainty = self.target_uncertainty.value()
+            active_banks = custom_profile.available_banks if custom_profile is not None else (1, 2)
+            if optimise and not active_banks:
+                raise ValueError("Assign and fit the material's calibration banks before path optimisation.")
             calculated_rows = []
 
             for row in range(self.prediction_table.rowCount()):
@@ -8637,40 +8739,33 @@ class MainWindow(QMainWindow):
                     raise ValueError(f"Prediction row {row + 1} has non-finite model coordinates.")
 
                 stage_readout = -((rotation @ model_point) + translation)
-                bank_1_state, bank_2_state = yield from self._iter_diffraction_bank_states_for_pose(
-                    stage_readout,
-                    omega_deg,
-                )
-                path_values = (
-                    float(bank_1_state["average_length"]),
-                    float(bank_2_state["average_length"]),
-                )
-                uamp_errors = ("", "")
-                if custom_profile is None:
-                    uamp_values = (
-                        enginx_rietveld_count_time_minutes(
-                            path_values[0], gauge_volume_mm3, count_time_material
-                        ),
-                        enginx_rietveld_count_time_minutes(
-                            path_values[1], gauge_volume_mm3, count_time_material
-                        ),
+                candidates = []
+                for candidate_omega in angles:
+                    bank_1_state, bank_2_state = yield from self._iter_diffraction_bank_states_for_pose(
+                        stage_readout, candidate_omega,
                     )
-                else:
-                    uamp_values, uamp_errors = predict_bank_exposures(
-                        custom_profile, path_values, gauge_volume_mm3, target_uncertainty
-                    )
-                calculated_rows.append(
-                    (
-                        stage_readout,
-                        path_values,
-                        tuple(None if value is None else ceil_exposure_uamp(value) for value in uamp_values),
-                        uamp_errors,
-                    )
-                )
+                    path_values = (float(bank_1_state["average_length"]), float(bank_2_state["average_length"]))
+                    if custom_profile is None:
+                        uamp_values = tuple(enginx_rietveld_count_time_minutes(path, gauge_volume_mm3, count_time_material)
+                                            for path in path_values)
+                        uamp_errors = ("", "")
+                    else:
+                        uamp_values, uamp_errors = predict_bank_exposures(
+                            custom_profile, path_values, gauge_volume_mm3, target_uncertainty)
+                    planned_values = tuple(None if value is None else exposure_with_margin(value) for value in uamp_values)
+                    candidates.append(PredictionPose(candidate_omega, path_values, planned_values, uamp_errors))
+                try:
+                    selected = choose_prediction_pose(candidates[0], candidates[1], previous_omega, active_banks) if optimise else candidates[0]
+                except ValueError as exc:
+                    raise ValueError(f"Prediction row {row + 1}: {exc}") from exc
+                previous_omega = selected.omega
+                calculated_rows.append((stage_readout, selected.omega, selected.paths,
+                                        tuple(None if value is None else ceil_exposure_uamp(value) for value in selected.exposures),
+                                        selected.errors))
 
             was_blocked = self.prediction_table.blockSignals(True)
             try:
-                for row, (stage_readout, path_values, uamp_values, uamp_errors) in enumerate(calculated_rows):
+                for row, (stage_readout, selected_omega, path_values, uamp_values, uamp_errors) in enumerate(calculated_rows):
                     label_item = self.prediction_table.item(row, 0)
                     if label_item is None:
                         self.prediction_table.setItem(row, 0, QTableWidgetItem(f"G{row + 1}"))
@@ -8680,21 +8775,25 @@ class MainWindow(QMainWindow):
                             item = QTableWidgetItem()
                             self.prediction_table.setItem(row, column, item)
                         item.setText(format_decimal(float(value)))
-                    for column, value in enumerate(path_values, start=7):
+                    omega_item = QTableWidgetItem(format_decimal(selected_omega))
+                    omega_item.setFlags(omega_item.flags() & ~Qt.ItemIsEditable)
+                    omega_item.setToolTip("Selected as a complete pose. Within 1 unrounded UAmp including the 5% margin, retain the previous row's Omega; the first row starts at the current Omega." if optimise else "Current Omega used for this prediction.")
+                    self.prediction_table.setItem(row, PREDICTION_OMEGA_COLUMN, omega_item)
+                    for column, value in enumerate(path_values, start=PREDICTION_PATH_COLUMNS[0]):
                         item = self.prediction_table.item(row, column)
                         if item is None:
                             item = QTableWidgetItem()
                             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                             self.prediction_table.setItem(row, column, item)
                         item.setText(f"{value:.1f}")
-                    for column, value in enumerate(uamp_values, start=9):
+                    for column, value in enumerate(uamp_values, start=PREDICTION_UAMP_COLUMNS[0]):
                         item = self.prediction_table.item(row, column)
                         if item is None:
                             item = QTableWidgetItem()
                             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                             self.prediction_table.setItem(row, column, item)
-                        item.setText("N/A" if value is None else str(value))
-                        item.setToolTip(uamp_errors[column - 9])
+                        item.setText("N/A" if value is None else format_exposure_uamp(value))
+                        item.setToolTip(uamp_errors[column - PREDICTION_UAMP_COLUMNS[0]] or "Includes 5% planning margin, then rounded up to 0.1 UAmp.")
             finally:
                 self.prediction_table.blockSignals(was_blocked)
 
@@ -8710,9 +8809,10 @@ class MainWindow(QMainWindow):
                     f"{count_time_material} for {target_uncertainty:g} {custom_profile.uncertainty_metric}"
                 )
             unavailable_note = " Some bank exposures are unavailable; see UAmp cell tooltips." if any(any(errors) for *_values, errors in calculated_rows) else ""
+            optimisation_note = f" Path optimisation compared {angles[0]:g} / {angles[1]:g} degrees with a 1 UAmp switching tolerance." if optimise else ""
             self.statusBar().showMessage(
                 f"Generated stage readouts, diffraction paths, and UAmp using {placement_description} and "
-                f"{exposure_description} (Omega {omega_deg:g}°).{unavailable_note}",
+                f"{exposure_description} (Omega {omega_deg:g}°).{unavailable_note}{optimisation_note}",
                 7000,
             )
         except Exception as exc:
@@ -8748,8 +8848,7 @@ class MainWindow(QMainWindow):
             self.show_error("No prediction rows", "Add one or more prediction rows first.")
             return
 
-        scan_rows: List[Tuple[float, float, float, float, int]] = []
-        omega_deg = float(self.pose_omega.value())
+        scan_rows: List[Tuple[float, float, float, float, float]] = []
         scan_options = self.prompt_scan_file_options()
         if scan_options is None:
             return
@@ -8766,8 +8865,12 @@ class MainWindow(QMainWindow):
                         )
                     stage_values.append(float(text))
 
+                omega_item = self.prediction_table.item(row, PREDICTION_OMEGA_COLUMN)
+                if omega_item is None or not omega_item.text().strip():
+                    raise ValueError(f"Prediction row {row + 1} is missing Omega. Regenerate predictions first.")
+                omega_deg = normalise_omega(float(omega_item.text()))
                 uamp_values = []
-                selected_columns = ((9, "UAmp1"),) if bank_selection == "Bank 1" else ((10, "UAmp2"),) if bank_selection == "Bank 2" else ((9, "UAmp1"), (10, "UAmp2"))
+                selected_columns = ((PREDICTION_UAMP_COLUMNS[0], "UAmp1"),) if bank_selection == "Bank 1" else ((PREDICTION_UAMP_COLUMNS[1], "UAmp2"),) if bank_selection == "Bank 2" else tuple(zip(PREDICTION_UAMP_COLUMNS, ("UAmp1", "UAmp2")))
                 for column, label in selected_columns:
                     item = self.prediction_table.item(row, column)
                     text = "" if item is None else item.text().strip()
@@ -8807,7 +8910,7 @@ class MainWindow(QMainWindow):
                                 f"{stage_y:.3f}",
                                 f"{stage_z:.3f}",
                                 format_scan_numeric(omega_value, decimals=3),
-                                str(int(uamp_value)),
+                                format_exposure_uamp(uamp_value),
                             ]
                         )
                         + "\n"
@@ -8969,14 +9072,16 @@ class MainWindow(QMainWindow):
                 raise ValueError("The selected prediction row contains an invalid model coordinate.") from exc
         return label, np.array(model_values, dtype=float)
 
-    def move_model_point_to_pivot(self, model_point: np.ndarray, label: str) -> None:
+    def move_model_point_to_pivot(self, model_point: np.ndarray, label: str, omega_deg: Optional[float] = None) -> None:
         stage_readout = self.stage_readout_for_model_point(np.asarray(model_point, dtype=float))
 
-        spin_boxes = (self.pose_x, self.pose_y, self.pose_z)
+        spin_boxes = (self.pose_x, self.pose_y, self.pose_z, self.pose_omega)
         previous_states = [box.blockSignals(True) for box in spin_boxes]
         self.pose_x.setValue(float(stage_readout[0]))
         self.pose_y.setValue(float(stage_readout[1]))
         self.pose_z.setValue(float(stage_readout[2]))
+        if omega_deg is not None:
+            self.pose_omega.setValue(normalise_omega(omega_deg))
         for box, previous in zip(spin_boxes, previous_states):
             box.blockSignals(previous)
 
@@ -9005,7 +9110,10 @@ class MainWindow(QMainWindow):
             if prediction_row is None:
                 raise ValueError("Select a prediction row first.")
             label, model_point = prediction_row
-            self.move_model_point_to_pivot(model_point, label)
+            row = self.selected_prediction_index()
+            item = self.prediction_table.item(row, PREDICTION_OMEGA_COLUMN)
+            omega = normalise_omega(float(item.text())) if item is not None and item.text().strip() else None
+            self.move_model_point_to_pivot(model_point, label, omega_deg=omega)
             return True
         except Exception as exc:
             if show_error:
@@ -9108,20 +9216,22 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.show_error("Diffraction map failed", str(exc))
 
+    def path_sampling_step(self) -> float:
+        combo = getattr(self, "path_sampling_combo", None)
+        return float(combo.currentData()) if combo is not None else DIFFRACTION_ANGLE_INTERVAL_DEG
+
+    def on_path_sampling_changed(self, _index=0):
+        self.clear_prediction_generated_values()
+        if hasattr(self, "_live_path_task"):
+            self._live_path_task.cancel()
+        self.invalidate_detector_map(update_scene=False)
+        self.update_scene(reset_camera=False)
+
     def diffraction_angle_axes(self) -> Tuple[np.ndarray, np.ndarray]:
-        horizontal_angles_deg = np.arange(
-            -ANGLED_DETECTOR_HORIZONTAL_HALF_ANGLE_DEG,
-            ANGLED_DETECTOR_HORIZONTAL_HALF_ANGLE_DEG + DIFFRACTION_ANGLE_INTERVAL_DEG * 0.5,
-            DIFFRACTION_ANGLE_INTERVAL_DEG,
-            dtype=float,
+        return diffraction_sampling_axes(
+            self.path_sampling_step(), ANGLED_DETECTOR_HORIZONTAL_HALF_ANGLE_DEG,
+            ANGLED_DETECTOR_VERTICAL_HALF_ANGLE_DEG,
         )
-        vertical_angles_deg = np.arange(
-            -ANGLED_DETECTOR_VERTICAL_HALF_ANGLE_DEG,
-            ANGLED_DETECTOR_VERTICAL_HALF_ANGLE_DEG + DIFFRACTION_ANGLE_INTERVAL_DEG * 0.5,
-            DIFFRACTION_ANGLE_INTERVAL_DEG,
-            dtype=float,
-        )
-        return horizontal_angles_deg, vertical_angles_deg
 
     def compute_diffraction_bank_states_for_pose(self, stage_readout_local, omega_deg):
         calculation = self._iter_diffraction_bank_states_for_pose(stage_readout_local, omega_deg)
@@ -9251,7 +9361,9 @@ class MainWindow(QMainWindow):
             "max_length": max_length,
             "average_length": average_length,
             "incoming_path_length": incoming_path_length,
-            "interval_deg": float(DIFFRACTION_ANGLE_INTERVAL_DEG),
+            "interval_deg": self.path_sampling_step(),
+            "horizontal_interval_deg": float(horizontal_angles_deg[1] - horizontal_angles_deg[0]) if len(horizontal_angles_deg) > 1 else 0.0,
+            "vertical_interval_deg": float(vertical_angles_deg[1] - vertical_angles_deg[0]) if len(vertical_angles_deg) > 1 else 0.0,
             "stage_pose": stage_pose_info,
         }
 
@@ -9610,14 +9722,6 @@ class MainWindow(QMainWindow):
         self.interaction_mode = mode
         self.sync_interaction_button_states()
 
-    def closeEvent(self, event):
-        self._closing_scene = True
-        if hasattr(self, "_live_path_task"):
-            self._live_path_task.cancel()
-        if getattr(self, "_prediction_job", None) is not None:
-            self._cancel_prediction_job()
-        super().closeEvent(event)
-
     def _on_live_paths_ready(self, key, result):
         if key == getattr(self, "_live_path_key", None):
             self.update_scene(reset_camera=False)
@@ -9627,7 +9731,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Path average unavailable: {message}", 5000)
 
     def update_scene(self, reset_camera: bool = False) -> None:
-        if not self.enable_3d or self.plotter is None:
+        if getattr(self, "_closing_scene", False) or not self.enable_3d or self.plotter is None:
             return
 
         self.ensure_scene_initialized()

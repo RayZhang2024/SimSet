@@ -17,10 +17,29 @@ class AcquisitionObservation:
     exposure_uamp: float
     uncertainty: float
     bank: Optional[int] = None
+    slit_distance_mm: Optional[float] = None
+    chopper_frequency_hz: Optional[float] = None
+    jaw_1_size_mm: Optional[str] = None
+    jaw_2_size_mm: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.bank not in (None, 1, 2):
             raise ValueError("Calibration bank must be Bank 1 or Bank 2.")
+        for field, label in (("slit_distance_mm", "Slit distance"), ("chopper_frequency_hz", "Chopper frequency")):
+            value = getattr(self, field)
+            if value is not None and str(value).strip() == "":
+                object.__setattr__(self, field, None)
+                continue
+            if value is not None:
+                number = float(value)
+                if not math.isfinite(number) or number < 0:
+                    raise ValueError(f"{label} must be finite and non-negative when recorded.")
+                object.__setattr__(self, field, number)
+        for field in ("jaw_1_size_mm", "jaw_2_size_mm"):
+            value = getattr(self, field)
+            if value is not None:
+                object.__setattr__(self, field, str(value).strip() or None)
+
         for name, value in (
             ("path length", self.path_length_mm),
             ("gauge volume", self.gauge_volume_mm3),
@@ -51,6 +70,10 @@ class AcquisitionObservation:
         return {
             "label": self.label,
             "bank": self.bank,
+            "slit_distance_mm": self.slit_distance_mm,
+            "chopper_frequency_hz": self.chopper_frequency_hz,
+            "jaw_1_size_mm": self.jaw_1_size_mm,
+            "jaw_2_size_mm": self.jaw_2_size_mm,
             "path_length_mm": float(self.path_length_mm),
             "gauge_volume_mm3": float(self.gauge_volume_mm3),
             "exposure_uamp": float(self.exposure_uamp),
@@ -62,6 +85,10 @@ class AcquisitionObservation:
         return cls(
             label=str(payload.get("label", "")),
             bank=payload.get("bank"),
+            slit_distance_mm=payload.get("slit_distance_mm"),
+            chopper_frequency_hz=payload.get("chopper_frequency_hz"),
+            jaw_1_size_mm=payload.get("jaw_1_size_mm"),
+            jaw_2_size_mm=payload.get("jaw_2_size_mm"),
             path_length_mm=float(payload["path_length_mm"]),
             gauge_volume_mm3=float(payload["gauge_volume_mm3"]),
             exposure_uamp=float(payload["exposure_uamp"]),
@@ -414,3 +441,38 @@ def required_exposure_both_banks(profile, bank_1_path_mm, bank_2_path_mm, gauge_
     values = tuple(profile.required_uamp(path, gauge_volume_mm3, target_uncertainty, bank=bank)
                    for bank, path in enumerate((bank_1_path_mm, bank_2_path_mm), 1))
     return values, max(values)
+
+
+def ceil_exposure_uamp(value: float) -> float:
+    """Round a predicted exposure up to 0.1 UAmp, ignoring float round-off."""
+    value = float(value)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("Exposure must be finite and non-negative.")
+    scaled = value * 10.0
+    nearest = round(scaled)
+    if math.isclose(scaled, nearest, rel_tol=1e-12, abs_tol=1e-9):
+        scaled = float(nearest)
+    return math.ceil(scaled) / 10.0
+
+
+def format_exposure_uamp(value) -> str:
+    """Preserve empty/unavailable cells; format numeric forecasts to one decimal."""
+    text = "" if value is None else str(value).strip()
+    if text in ("", "N/A"):
+        return text
+    try:
+        return f"{ceil_exposure_uamp(float(text)):.1f}"
+    except ValueError:
+        return text
+
+
+def exposure_with_margin(value: float) -> float:
+    """Add the planning margin once; calibration measurements remain unchanged."""
+    value = float(value)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("Exposure must be finite and non-negative.")
+    return value * 1.05
+
+
+def planned_exposure_uamp(value: float) -> float:
+    return ceil_exposure_uamp(exposure_with_margin(value))
