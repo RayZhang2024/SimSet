@@ -156,6 +156,13 @@ The Estimate UAmp command uses the current material, collimator, slit width, sli
 
 For built-in reference materials, the estimate uses the built-in Rietveld count-time law. For calibrated custom materials, it uses the material acquisition profile and Target uncertainty.
 
+Custom material calibrations are bank-specific. In **Setting > Manage Materials**, choose Bank 1, Bank 2, or Both banks independently. Each measurement has a Bank selector; each bank is fitted separately and has its own optional effective mu, path range, and residual. Both-bank profiles require measurements for both banks. UAmp1 uses only Bank 1's calibration and Path 1; UAmp2 uses only Bank 2's calibration and Path 2. An unavailable bank result appears as N/A with an explanation in its tooltip. Scan export requires valid exposure values only for the banks selected; Both banks requires both and uses the larger exposure.
+
+In **Acquisition Estimation**, choose the bank on each row and leave exactly one numeric quantity blank. Use that bank's path length. **Required exposure for both banks** accepts two paths, a gauge volume and target uncertainty, adds a result for each bank, and reports the shared exposure needed to meet both independent targets. It uses the larger requirement, rounded up. Paths are prefilled from the selected prediction row when available.
+
+Older Bank 1/Bank 2 materials retain their assigned bank. Older profiles marked Both banks independently or Combined fit need their measurements assigned to banks and refitted before use. They remain available for review; no bank is guessed from their exposure values. Combined fit is no longer offered for new calibrations.
+
+
 If Estimate UAmp fails, check that Path 1 and Path 2 have already been generated and that the material setup is valid.
 
 ## Save and Export
