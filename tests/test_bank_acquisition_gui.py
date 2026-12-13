@@ -27,7 +27,7 @@ class BankAcquisitionGuiTests(unittest.TestCase):
             scope=d.findChild(QComboBox,'materialBankScope')
             self.assertNotIn('Combined fit',[scope.itemText(i) for i in range(scope.count())])
             table=d.findChild(QTableWidget,'calibrationMeasurements')
-            self.assertEqual(table.columnCount(),6)
+            self.assertEqual(table.columnCount(),10)
             self.assertEqual([table.cellWidget(r,5).currentData() for r in range(table.rowCount())],[1,1,2,2])
             self.button(d,'Fit Calibration').click()
             summary=d.findChild(QPlainTextEdit,'calibrationSummary').toPlainText()
@@ -71,7 +71,7 @@ class BankAcquisitionGuiTests(unittest.TestCase):
             for col,value in [(1,'8'),(2,'15'),(4,'10')]:t.item(0,col).setText(value)
             t.cellWidget(0,5).setCurrentIndex(t.cellWidget(0,5).findData(2))
             self.button(d,'Estimate Missing').click()
-            self.assertAlmostEqual(float(t.item(0,3).text()),3*math.exp(.08*15),places=5)
+            self.assertEqual(t.item(0,3).text(),'10.5')
             return QDialog.Rejected
         with patch.object(QDialog,'exec_',inspect):self.w.open_acquisition_estimation_dialog()
     def test_paired_estimation_reports_shared_maximum(self):
@@ -83,7 +83,7 @@ class BankAcquisitionGuiTests(unittest.TestCase):
             t=d.findChild(QTableWidget,'acquisitionEstimates')
             self.assertEqual([t.cellWidget(i,5).currentData() for i in (1,2)],[1,2])
             text=d.findChild(QPlainTextEdit,'estimationStatus').toPlainText()
-            self.assertIn('Shared exposure: 23 uAmp',text);self.assertIn('controlled by Bank 2',text)
+            self.assertIn('Shared exposure: 23.3 uAmp',text);self.assertIn('controlled by Bank 2',text)
             return QDialog.Rejected
         with patch.object(QDialog,'exec_',inspect):self.w.open_acquisition_estimation_dialog()
     def generate(self,profile):
@@ -95,7 +95,7 @@ class BankAcquisitionGuiTests(unittest.TestCase):
             yield
             return ({'average_length':15.},{'average_length':25.})
         w._iter_diffraction_bank_states_for_pose=paths
-        w.populate_table_rows(w.prediction_table,[('G1','0','0','0',*(['']*7))],w.prediction_table.read_only_columns)
+        w.populate_table_rows(w.prediction_table,[('G1','0','0','0',*(['']*8))],w.prediction_table.read_only_columns)
         w.generate_prediction_outputs()
         for _ in range(100):
             if w._prediction_job is None:break
@@ -103,13 +103,13 @@ class BankAcquisitionGuiTests(unittest.TestCase):
         self.assertIsNone(w._prediction_job);w.show_error.assert_not_called()
     def test_prediction_uamp_columns_use_different_calibrations(self):
         self.generate(both_profile())
-        self.assertEqual(self.w.prediction_table.item(0,9).text(),'2')
-        self.assertEqual(self.w.prediction_table.item(0,10).text(),'23')
+        self.assertEqual(self.w.prediction_table.item(0,10).text(),'1.5')
+        self.assertEqual(self.w.prediction_table.item(0,11).text(),'23.3')
     def test_single_bank_prediction_and_scan_validation(self):
         p=fit_material_acquisition_profile('Only 2',[o for o in bank_observations() if o.bank==2],bank_scope='Bank 2')
         self.generate(p)
-        self.assertEqual(self.w.prediction_table.item(0,9).text(),'N/A')
-        self.assertIn('no Bank 1',self.w.prediction_table.item(0,9).toolTip())
+        self.assertEqual(self.w.prediction_table.item(0,10).text(),'N/A')
+        self.assertIn('no Bank 1',self.w.prediction_table.item(0,10).toolTip())
         self.w.prompt_scan_file_options=lambda:('scan','Bank 2')
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'scan.txt'

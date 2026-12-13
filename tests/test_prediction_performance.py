@@ -79,22 +79,22 @@ class PredictionPerformanceTests(unittest.TestCase):
 
     def test_prediction_generation_finishes_atomically(self):
         w=self.window
-        w.populate_table_rows(w.prediction_table,[('G1','0','0','0',*(['']*7))],w.prediction_table.read_only_columns)
+        w.populate_table_rows(w.prediction_table,[('G1','0','0','0',*(['']*8))],w.prediction_table.read_only_columns)
         w.generate_prediction_outputs()
         self.assertIsNotNone(w._prediction_job)
         for _ in range(200):
             if w._prediction_job is None: break
             w._prediction_job.step()
         self.assertIsNone(w._prediction_job)
-        self.assertNotEqual(w.prediction_table.item(0,7).text(),'')
-        self.assertNotEqual(w.prediction_table.item(0,9).text(),'')
+        self.assertNotEqual(w.prediction_table.item(0,8).text(),'')
+        self.assertNotEqual(w.prediction_table.item(0,10).text(),'')
 
     def test_prediction_generation_cancellation_keeps_existing_outputs(self):
         w=self.window
-        values=('G1','0','0','0',*(['old']*7))
+        values=('G1','0','0','0',*(['old']*8))
         w.populate_table_rows(w.prediction_table,[values],w.prediction_table.read_only_columns)
         w.generate_prediction_outputs();w._cancel_prediction_job()
-        self.assertEqual(w.prediction_table.item(0,7).text(),'old')
+        self.assertEqual(w.prediction_table.item(0,8).text(),'old')
         self.assertIsNone(w._prediction_job)
 
     def test_large_point_list_keeps_points_and_reuses_selected_label(self):
@@ -106,7 +106,7 @@ class PredictionPerformanceTests(unittest.TestCase):
         try:
             w.show_path_lengths_checkbox.blockSignals(True)
             w.show_path_lengths_checkbox.setChecked(False)
-            rows = [(f"G{i}", str(i * .01), "0", "0", *([""] * 7)) for i in range(51)]
+            rows = [(f"G{i}", str(i * .01), "0", "0", *([""] * 8)) for i in range(51)]
             w.populate_table_rows(w.prediction_table, rows, w.prediction_table.read_only_columns)
             w.prediction_table.blockSignals(True)
             w.prediction_table.setCurrentCell(0, 1)
