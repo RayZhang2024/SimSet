@@ -109,10 +109,15 @@ from placement_fit import (
 from auto_realign import AutoRealignError, estimate_auto_realign, triangulated_faces
 from corner_detection import CornerDetectionError, detect_surface_corners
 from scene_tasks import SceneTask
+from diffraction.acquisition_widgets import (
+    set_calibration_bank, set_estimation_bank, calibration_status, plot_bank_calibrations,
+)
 from diffraction.acquisition import (
     AcquisitionObservation,
     MaterialAcquisitionProfile,
     estimate_missing_acquisition_value,
+    predict_bank_exposures,
+    required_exposure_both_banks,
     fit_material_acquisition_profile,
     load_material_acquisition_profiles,
     save_material_acquisition_profiles,
@@ -5624,7 +5629,7 @@ class MainWindow(QMainWindow):
             | Qt.WindowMinMaxButtonsHint
             | Qt.WindowMaximizeButtonHint
         )
-        resize_dialog_to_available_screen(dialog, 1040, 560)
+        resize_dialog_to_available_screen(dialog, 1180, 660)
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(10, 10, 10, 10)
 
@@ -5633,7 +5638,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(content_splitter, stretch=1)
 
         left_panel = QWidget()
-        left_panel.setMinimumWidth(360)
+        left_panel.setMinimumWidth(480)
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(0, 0, 6, 0)
         left_layout.setSpacing(8)
@@ -5646,7 +5651,7 @@ class MainWindow(QMainWindow):
         content_splitter.addWidget(right_panel)
         content_splitter.setStretchFactor(0, 0)
         content_splitter.setStretchFactor(1, 1)
-        content_splitter.setSizes([380, 660])
+        content_splitter.setSizes([640, 540])
 
         current_name = self.count_time_material.currentText()
         current_profile = self.custom_acquisition_profiles.get(current_name)
@@ -5659,40 +5664,43 @@ class MainWindow(QMainWindow):
         selector_row = QHBoxLayout()
         selector_row.addWidget(QLabel("Material profile"))
         profile_selector = NoWheelComboBox()
+        profile_selector.setObjectName("materialProfileSelector")
         profile_selector.setMaximumWidth(300)
         selector_row.addWidget(profile_selector)
         selector_row.addStretch(1)
         profile_layout.addLayout(selector_row)
         form = QFormLayout()
         material_edit = QLineEdit(current_profile.name if current_profile is not None else "")
+        material_edit.setObjectName("materialName")
         metric_edit = QLineEdit(
             current_profile.uncertainty_metric if current_profile is not None else "Microstrain uncertainty"
         )
         bank_combo = NoWheelComboBox()
-        bank_combo.addItems(["Both banks independently", "Bank 1", "Bank 2", "Combined fit"])
+        bank_combo.setObjectName("materialBankScope")
+        bank_combo.addItems(["Both banks independently", "Bank 1", "Bank 2"])
         if current_profile is not None:
-            if bank_combo.findText(current_profile.bank_scope) < 0:
-                bank_combo.addItem(current_profile.bank_scope)
-            bank_combo.setCurrentText(current_profile.bank_scope)
+            bank_combo.setCurrentText(current_profile.bank_scope if current_profile.bank_scope in ("Bank 1", "Bank 2") else "Both banks independently")
         exposure_unit_edit = QLineEdit(current_profile.exposure_unit if current_profile is not None else "uAmp")
-        supplied_mu_edit = QLineEdit()
-        if current_profile is not None and current_profile.mode == "supplied_mu" and current_profile.mu_per_mm is not None:
-            supplied_mu_edit.setText(f"{current_profile.mu_per_mm:.8g}")
-        supplied_mu_edit.setPlaceholderText("Optional for a single path length")
+        supplied_mu_edits = {bank: QLineEdit() for bank in (1, 2)}
+        for bank, field in supplied_mu_edits.items():
+            field.setObjectName(f"bank{bank}Mu")
+            field.setPlaceholderText("Optional for a single path length")
         form.addRow("Material name", material_edit)
         form.addRow("Uncertainty metric", metric_edit)
         form.addRow("Detector/bank basis", bank_combo)
         form.addRow("Exposure unit", exposure_unit_edit)
-        form.addRow("Effective mu (mm^-1)", supplied_mu_edit)
+        form.addRow("Bank 1 effective mu (mm^-1)", supplied_mu_edits[1])
+        form.addRow("Bank 2 effective mu (mm^-1)", supplied_mu_edits[2])
         profile_layout.addLayout(form)
         left_layout.addWidget(profile_group)
 
         measurements_group = QGroupBox("Calibration Measurements")
         measurements_layout = QVBoxLayout(measurements_group)
         measurements_layout.setContentsMargins(8, 10, 8, 8)
-        table = QTableWidget(0, 5)
+        table = QTableWidget(0, 6)
+        table.setObjectName("calibrationMeasurements")
         table.setHorizontalHeaderLabels(
-            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty"]
+            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty", "Bank"]
         )
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -5735,6 +5743,7 @@ class MainWindow(QMainWindow):
             )
             for column, value in enumerate(values):
                 table.setItem(row, column, QTableWidgetItem("" if value == "" else str(value)))
+            set_calibration_bank(table, row, observation.bank if observation is not None else None, bank_combo.currentText())
 
         if current_profile is None:
             add_row()
@@ -5743,11 +5752,12 @@ class MainWindow(QMainWindow):
                 add_row(observation)
 
         status = QPlainTextEdit()
+        status.setObjectName("calibrationSummary")
         status.setReadOnly(True)
         status.setMinimumHeight(62)
         status.setMaximumHeight(88)
         status.setPlainText(
-            "Enter one or more calibration runs. A single path length only predicts that same path unless "
+            "Assign a bank to each run. Each bank needs its own measurements. A single path only predicts that path unless "
             "effective mu is supplied; two or more distinct path lengths fit mu."
         )
         summary_group = QGroupBox("Calibration Summary")
@@ -5761,7 +5771,7 @@ class MainWindow(QMainWindow):
             for row in range(table.rowCount()):
                 texts = [
                     "" if table.item(row, column) is None else table.item(row, column).text().strip()
-                    for column in range(table.columnCount())
+                    for column in range(5)
                 ]
                 if not any(texts):
                     continue
@@ -5775,42 +5785,27 @@ class MainWindow(QMainWindow):
                             path_length_mm=float(texts[2]),
                             exposure_uamp=float(texts[3]),
                             uncertainty=float(texts[4]),
+                            bank=table.cellWidget(row, 5).currentData(),
                         )
                     )
                 except ValueError as exc:
                     raise ValueError(f"Calibration row {row + 1}: {exc}") from exc
-            supplied_mu_text = supplied_mu_edit.text().strip()
-            supplied_mu = None if supplied_mu_text == "" else float(supplied_mu_text)
+            supplied_mus = {
+                bank: (None if field.text().strip() == "" else float(field.text()))
+                for bank, field in supplied_mu_edits.items()
+                if bank_combo.currentText() in ("Both banks independently", f"Bank {bank}")
+            }
             return fit_material_acquisition_profile(
                 material_edit.text(),
                 observations,
                 uncertainty_metric=metric_edit.text(),
                 bank_scope=bank_combo.currentText(),
                 exposure_unit=exposure_unit_edit.text(),
-                supplied_mu_per_mm=supplied_mu,
+                supplied_mu_by_bank=supplied_mus,
             )
 
-        def profile_status_text(profile: MaterialAcquisitionProfile) -> str:
-            path_min, path_max = profile.path_range_mm
-            mode_names = {
-                "single_path": "Single-path calibration",
-                "supplied_mu": "Single-path calibration with supplied mu",
-                "two_point_fit": "Two-point path calibration",
-                "multi_point_fit": "Multi-point path calibration",
-            }
-            lines = [
-                mode_names.get(profile.mode, profile.mode),
-                f"Measurements: {len(profile.observations)}; calibrated path range: {path_min:g} to {path_max:g} mm",
-            ]
-            if profile.mu_per_mm is None:
-                lines.append("Path prediction unavailable outside the measured path length until mu is supplied or fitted.")
-            else:
-                lines.append(f"Effective mu: {profile.mu_per_mm:.8g} mm^-1")
-                if profile.rms_log_residual is not None and profile.mode == "multi_point_fit":
-                    lines.append(f"RMS log residual: {profile.rms_log_residual:.5g}")
-                if profile.mu_per_mm < 0.0:
-                    lines.append("Warning: fitted mu is negative; check calibration measurements before use.")
-            return "\n".join(lines)
+        def profile_status_text(profile):
+            return calibration_status(profile)
 
         def clear_fit_plot(message: str) -> None:
             if fit_axes is None or residual_axes is None or fit_canvas is None:
@@ -5824,81 +5819,8 @@ class MainWindow(QMainWindow):
             residual_axes.axhline(0.0, color="#94a3b8", linewidth=0.8)
             fit_canvas.draw_idle()
 
-        def plot_profile_fit(profile: MaterialAcquisitionProfile) -> None:
-            if fit_axes is None or residual_axes is None or fit_canvas is None:
-                return
-            path_values = np.asarray(
-                [observation.path_length_mm for observation in profile.observations],
-                dtype=float,
-            )
-            normalized_values = np.asarray(
-                [observation.normalized_log_exposure() for observation in profile.observations],
-                dtype=float,
-            )
-            fit_axes.clear()
-            residual_axes.clear()
-            fit_axes.plot(
-                path_values,
-                normalized_values,
-                color="#2563a9",
-                linestyle="None",
-                marker="o",
-                markersize=6,
-                label="Calibration observations",
-            )
-            for observation, path_value, normalized_value in zip(
-                profile.observations,
-                path_values,
-                normalized_values,
-            ):
-                fit_axes.annotate(
-                    observation.label,
-                    (path_value, normalized_value),
-                    xytext=(6, 6),
-                    textcoords="offset points",
-                    color="#1f2937",
-                    fontsize=8,
-                )
-            if profile.mu_per_mm is not None and profile.log_scale is not None:
-                path_min = float(np.min(path_values))
-                path_max = float(np.max(path_values))
-                margin = max((path_max - path_min) * 0.08, 1.0)
-                line_paths = np.linspace(path_min - margin, path_max + margin, 100)
-                line_values = float(profile.log_scale) + float(profile.mu_per_mm) * line_paths
-                fitted_values = float(profile.log_scale) + float(profile.mu_per_mm) * path_values
-                residuals = normalized_values - fitted_values
-                fit_axes.plot(
-                    line_paths,
-                    line_values,
-                    color="#dc2626",
-                    linewidth=1.5,
-                    label=f"Fit: mu={profile.mu_per_mm:.6g} mm^-1",
-                )
-                residual_axes.plot(
-                    path_values,
-                    residuals,
-                    color="#475569",
-                    linestyle="None",
-                    marker="o",
-                    markersize=5,
-                )
-                fit_axes.legend(loc="best")
-            else:
-                residual_axes.text(
-                    0.5,
-                    0.5,
-                    "No path-length fit without effective mu",
-                    transform=residual_axes.transAxes,
-                    ha="center",
-                    va="center",
-                )
-            residual_axes.axhline(0.0, color="#94a3b8", linewidth=0.8)
-            fit_axes.set_title(f"Acquisition calibration fit: {profile.name}")
-            fit_axes.set_ylabel("log(UAmp * V * uncertainty^2)")
-            fit_axes.tick_params(axis="x", labelbottom=False)
-            residual_axes.set_xlabel("Path length (mm)")
-            residual_axes.set_ylabel("Residual")
-            fit_canvas.draw_idle()
+        def plot_profile_fit(profile):
+            plot_bank_calibrations(profile, fit_axes, residual_axes, fit_canvas)
 
         def fit_preview() -> None:
             try:
@@ -5958,7 +5880,7 @@ class MainWindow(QMainWindow):
         left_layout.addLayout(action_row)
 
         def set_calibration_editable(editable: bool) -> None:
-            for widget in (material_edit, metric_edit, bank_combo, exposure_unit_edit, supplied_mu_edit, table):
+            for widget in (material_edit, metric_edit, bank_combo, exposure_unit_edit, *supplied_mu_edits.values(), table):
                 widget.setEnabled(editable)
             for button in (add_button, remove_button, fit_button, save_button):
                 button.setEnabled(editable)
@@ -5969,7 +5891,8 @@ class MainWindow(QMainWindow):
             metric_edit.setText("Microstrain uncertainty")
             bank_combo.setCurrentText("Both banks independently")
             exposure_unit_edit.setText("uAmp")
-            supplied_mu_edit.setText("")
+            for field in supplied_mu_edits.values():
+                field.clear()
 
         def populate_profile_selector(selected_kind: str = "new", selected_name: Optional[str] = None) -> None:
             previous_state = profile_selector.blockSignals(True)
@@ -6025,12 +5948,12 @@ class MainWindow(QMainWindow):
                 delete_button.setEnabled(True)
                 material_edit.setText(profile.name)
                 metric_edit.setText(profile.uncertainty_metric)
-                if bank_combo.findText(profile.bank_scope) < 0:
-                    bank_combo.addItem(profile.bank_scope)
-                bank_combo.setCurrentText(profile.bank_scope)
+                bank_combo.setCurrentText(profile.bank_scope if profile.bank_scope in ("Bank 1", "Bank 2") else "Both banks independently")
                 exposure_unit_edit.setText(profile.exposure_unit)
-                if profile.mode == "supplied_mu" and profile.mu_per_mm is not None:
-                    supplied_mu_edit.setText(f"{profile.mu_per_mm:.8g}")
+                for bank in profile.available_banks:
+                    curve = profile.for_bank(bank)
+                    if curve.mode == "supplied_mu" and curve.mu_per_mm is not None:
+                        supplied_mu_edits[bank].setText(f"{curve.mu_per_mm:.8g}")
                 for observation in profile.observations:
                     add_row(observation)
                 status.setPlainText(profile_status_text(profile))
@@ -6040,7 +5963,7 @@ class MainWindow(QMainWindow):
             delete_button.setEnabled(False)
             add_row()
             status.setPlainText(
-                "Enter one or more calibration runs. A single path length only predicts that same path unless "
+                "Assign a bank to each run. Each bank needs its own measurements. A single path only predicts that path unless "
                 "effective mu is supplied; two or more distinct path lengths fit mu."
             )
             clear_fit_plot("Enter calibration observations, then select Fit Calibration")
@@ -6068,6 +5991,16 @@ class MainWindow(QMainWindow):
             load_selected_profile()
             self.statusBar().showMessage(f"Deleted acquisition calibration for {name}.", 5000)
 
+        def sync_bank_scope():
+            scope = bank_combo.currentText()
+            for row in range(table.rowCount()):
+                combo = table.cellWidget(row, 5)
+                bank = combo.currentData() if combo is not None else None
+                set_calibration_bank(table, row, bank, scope)
+            for bank, field in supplied_mu_edits.items():
+                field.setEnabled(scope == "Both banks independently" or scope == f"Bank {bank}")
+
+        bank_combo.currentTextChanged.connect(lambda _text: sync_bank_scope())
         profile_selector.currentIndexChanged.connect(lambda _index: load_selected_profile())
         delete_button.clicked.connect(delete_profile)
         if current_name in self.custom_acquisition_profiles:
@@ -6094,6 +6027,7 @@ class MainWindow(QMainWindow):
         top_row = QHBoxLayout()
         top_row.addWidget(QLabel("Material"))
         material_combo = NoWheelComboBox()
+        material_combo.setObjectName("estimateMaterial")
         material_combo.setMaximumWidth(320)
         for name in sorted(self.custom_acquisition_profiles):
             material_combo.addItem(name)
@@ -6105,14 +6039,15 @@ class MainWindow(QMainWindow):
 
         help_label = QLabel(
             "Fill exactly three numeric values in each row; leave one of gauge volume, path length, "
-            "exposure, or fitting uncertainty blank to estimate it from the selected calibrated material."
+            "exposure, or fitting uncertainty blank. Select the bank whose calibration and path apply."
         )
         help_label.setWordWrap(True)
         layout.addWidget(help_label)
 
-        table = QTableWidget(0, 5)
+        table = QTableWidget(0, 6)
+        table.setObjectName("acquisitionEstimates")
         table.setHorizontalHeaderLabels(
-            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty"]
+            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty", "Bank"]
         )
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -6121,6 +6056,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(table, stretch=1)
 
         status = QPlainTextEdit()
+        status.setObjectName("estimationStatus")
         status.setReadOnly(True)
         status.setMaximumHeight(82)
         layout.addWidget(status)
@@ -6131,6 +6067,7 @@ class MainWindow(QMainWindow):
             values = (f"Run {row + 1}", "", "", "", "")
             for column, value in enumerate(values):
                 table.setItem(row, column, QTableWidgetItem(value))
+            set_estimation_bank(table, row, self.custom_acquisition_profiles.get(material_combo.currentText()))
 
         def remove_selected_rows() -> None:
             rows = sorted({index.row() for index in table.selectedIndexes()}, reverse=True)
@@ -6159,13 +6096,14 @@ class MainWindow(QMainWindow):
                 for row in range(table.rowCount()):
                     row_values = [
                         "" if table.item(row, column) is None else table.item(row, column).text().strip()
-                        for column in range(table.columnCount())
+                        for column in range(5)
                     ]
                     if not any(row_values):
                         continue
                     try:
                         missing_name, value = estimate_missing_acquisition_value(
                             profile,
+                            bank=table.cellWidget(row, 5).currentData(),
                             gauge_volume_mm3=optional_float(row, 1, "Gauge volume"),
                             path_length_mm=optional_float(row, 2, "Path length"),
                             exposure_uamp=optional_float(row, 3, "Exposure"),
@@ -6186,11 +6124,63 @@ class MainWindow(QMainWindow):
                         item = QTableWidgetItem()
                         table.setItem(row, column, item)
                     item.setText(format_trimmed_decimal(value, decimals=6))
-                    messages.append(f"Row {row + 1}: estimated {table.horizontalHeaderItem(column).text()} = {format_trimmed_decimal(value, decimals=6)}")
+                    messages.append(f"Row {row + 1} (Bank {table.cellWidget(row, 5).currentData()}): estimated {table.horizontalHeaderItem(column).text()} = {format_trimmed_decimal(value, decimals=6)}")
             finally:
                 table.blockSignals(previous_state)
             status.setPlainText("\n".join(messages) if messages else "No rows to estimate.")
 
+        def refresh_estimation_banks():
+            profile = self.custom_acquisition_profiles.get(material_combo.currentText())
+            for row in range(table.rowCount()):
+                combo = table.cellWidget(row, 5)
+                set_estimation_bank(table, row, profile, combo.currentData() if combo else None)
+            if profile is not None and profile.requires_bank_assignment:
+                status.setPlainText(calibration_status(profile))
+
+        def estimate_both_banks():
+            profile = self.custom_acquisition_profiles.get(material_combo.currentText())
+            if profile is None or profile.available_banks != (1, 2):
+                status.setPlainText("Choose a material calibrated separately for both banks first.")
+                return
+            inputs = QDialog(dialog)
+            inputs.setWindowTitle("Required exposure for both banks")
+            form_layout = QFormLayout(inputs)
+            prediction_row = self.selected_prediction_index()
+            paths = []
+            for column in (7, 8):
+                item = self.prediction_table.item(prediction_row, column) if prediction_row is not None else None
+                paths.append(item.text() if item is not None else "")
+            fields = [QLineEdit(paths[0]), QLineEdit(paths[1]),
+                      QLineEdit(str(self.slit_width.value()*self.slit_height.value()*float(self.collimator.currentText()))),
+                      QLineEdit(str(self.target_uncertainty.value()))]
+            for index, (label, field) in enumerate(zip(("Bank 1 path (mm)", "Bank 2 path (mm)", "Gauge volume (mm3)", "Target uncertainty"), fields)):
+                field.setObjectName(f"bothBankInput{index}")
+                form_layout.addRow(label, field)
+            explanation = QLabel("Each bank uses its own path and calibration. The shared exposure is the larger requirement. Paths are prefilled from the selected prediction row when available.")
+            explanation.setWordWrap(True)
+            form_layout.addRow(explanation)
+            buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, parent=inputs)
+            buttons.accepted.connect(inputs.accept)
+            buttons.rejected.connect(inputs.reject)
+            form_layout.addRow(buttons)
+            if inputs.exec_() != QDialog.Accepted:
+                return
+            try:
+                path1, path2, volume, target = [float(field.text()) for field in fields]
+                exposures, shared = required_exposure_both_banks(profile, path1, path2, volume, target)
+            except ValueError as exc:
+                status.setPlainText(str(exc))
+                return
+            for bank, path, exposure in zip((1,2), (path1,path2), exposures):
+                add_row()
+                row = table.rowCount()-1
+                for column, value in enumerate((f"Both banks / Bank {bank}",volume,path,exposure,target)):
+                    table.item(row,column).setText(str(value))
+                set_estimation_bank(table, row, profile, bank)
+            controlling = "both banks" if np.isclose(exposures[0], exposures[1]) else f"Bank {1 if exposures[0] > exposures[1] else 2}"
+            status.setPlainText(f"Bank 1: {exposures[0]:.6g} uAmp; Bank 2: {exposures[1]:.6g} uAmp. Shared exposure: {ceil_exposure_uamp(shared)} uAmp (rounded up), controlled by {controlling}.")
+
+        material_combo.currentTextChanged.connect(lambda _text: refresh_estimation_banks())
         button_row = QHBoxLayout()
         add_button = QPushButton("Add Row")
         add_button.clicked.connect(add_row)
@@ -6198,9 +6188,11 @@ class MainWindow(QMainWindow):
         remove_button.clicked.connect(remove_selected_rows)
         estimate_button = QPushButton("Estimate Missing")
         estimate_button.clicked.connect(estimate_rows)
+        both_button = QPushButton("Required exposure for both banks")
+        both_button.clicked.connect(estimate_both_banks)
         close_button = QPushButton("Close")
         close_button.clicked.connect(dialog.reject)
-        for button in (add_button, remove_button, estimate_button, close_button):
+        for button in (add_button, remove_button, estimate_button, both_button, close_button):
             button_row.addWidget(button)
         button_row.addStretch(1)
         layout.addLayout(button_row)
@@ -8653,6 +8645,7 @@ class MainWindow(QMainWindow):
                     float(bank_1_state["average_length"]),
                     float(bank_2_state["average_length"]),
                 )
+                uamp_errors = ("", "")
                 if custom_profile is None:
                     uamp_values = (
                         enginx_rietveld_count_time_minutes(
@@ -8663,21 +8656,21 @@ class MainWindow(QMainWindow):
                         ),
                     )
                 else:
-                    uamp_values = (
-                        custom_profile.required_uamp(path_values[0], gauge_volume_mm3, target_uncertainty),
-                        custom_profile.required_uamp(path_values[1], gauge_volume_mm3, target_uncertainty),
+                    uamp_values, uamp_errors = predict_bank_exposures(
+                        custom_profile, path_values, gauge_volume_mm3, target_uncertainty
                     )
                 calculated_rows.append(
                     (
                         stage_readout,
                         path_values,
-                        tuple(ceil_exposure_uamp(value) for value in uamp_values),
+                        tuple(None if value is None else ceil_exposure_uamp(value) for value in uamp_values),
+                        uamp_errors,
                     )
                 )
 
             was_blocked = self.prediction_table.blockSignals(True)
             try:
-                for row, (stage_readout, path_values, uamp_values) in enumerate(calculated_rows):
+                for row, (stage_readout, path_values, uamp_values, uamp_errors) in enumerate(calculated_rows):
                     label_item = self.prediction_table.item(row, 0)
                     if label_item is None:
                         self.prediction_table.setItem(row, 0, QTableWidgetItem(f"G{row + 1}"))
@@ -8700,7 +8693,8 @@ class MainWindow(QMainWindow):
                             item = QTableWidgetItem()
                             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                             self.prediction_table.setItem(row, column, item)
-                        item.setText(str(value))
+                        item.setText("N/A" if value is None else str(value))
+                        item.setToolTip(uamp_errors[column - 9])
             finally:
                 self.prediction_table.blockSignals(was_blocked)
 
@@ -8715,9 +8709,10 @@ class MainWindow(QMainWindow):
                 exposure_description = (
                     f"{count_time_material} for {target_uncertainty:g} {custom_profile.uncertainty_metric}"
                 )
+            unavailable_note = " Some bank exposures are unavailable; see UAmp cell tooltips." if any(any(errors) for *_values, errors in calculated_rows) else ""
             self.statusBar().showMessage(
                 f"Generated stage readouts, diffraction paths, and UAmp using {placement_description} and "
-                f"{exposure_description} (Omega {omega_deg:g}°).",
+                f"{exposure_description} (Omega {omega_deg:g}°).{unavailable_note}",
                 7000,
             )
         except Exception as exc:
@@ -8772,21 +8767,16 @@ class MainWindow(QMainWindow):
                     stage_values.append(float(text))
 
                 uamp_values = []
-                for column, label in zip((9, 10), ("UAmp1", "UAmp2")):
+                selected_columns = ((9, "UAmp1"),) if bank_selection == "Bank 1" else ((10, "UAmp2"),) if bank_selection == "Bank 2" else ((9, "UAmp1"), (10, "UAmp2"))
+                for column, label in selected_columns:
                     item = self.prediction_table.item(row, column)
                     text = "" if item is None else item.text().strip()
-                    if text == "":
-                        raise ValueError(
-                            f"Prediction row {row + 1} is missing {label}. Estimate UAmp first."
-                        )
+                    if text in ("", "N/A"):
+                        detail = item.toolTip() if item is not None else "Estimate UAmp first."
+                        raise ValueError(f"Prediction row {row + 1}: {label} is unavailable. {detail}")
                     uamp_values.append(float(text))
 
-                if bank_selection == "Bank 1":
-                    selected_uamp = ceil_exposure_uamp(uamp_values[0])
-                elif bank_selection == "Bank 2":
-                    selected_uamp = ceil_exposure_uamp(uamp_values[1])
-                else:
-                    selected_uamp = ceil_exposure_uamp(max(uamp_values))
+                selected_uamp = ceil_exposure_uamp(max(uamp_values))
                 scan_rows.append((stage_values[0], stage_values[1], stage_values[2], omega_deg, selected_uamp))
         except Exception as exc:
             self.show_error("Create scan file failed", str(exc))

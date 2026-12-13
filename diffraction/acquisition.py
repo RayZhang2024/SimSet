@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -16,8 +16,11 @@ class AcquisitionObservation:
     gauge_volume_mm3: float
     exposure_uamp: float
     uncertainty: float
+    bank: Optional[int] = None
 
     def __post_init__(self) -> None:
+        if self.bank not in (None, 1, 2):
+            raise ValueError("Calibration bank must be Bank 1 or Bank 2.")
         for name, value in (
             ("path length", self.path_length_mm),
             ("gauge volume", self.gauge_volume_mm3),
@@ -47,6 +50,7 @@ class AcquisitionObservation:
     def to_dict(self) -> dict:
         return {
             "label": self.label,
+            "bank": self.bank,
             "path_length_mm": float(self.path_length_mm),
             "gauge_volume_mm3": float(self.gauge_volume_mm3),
             "exposure_uamp": float(self.exposure_uamp),
@@ -57,6 +61,7 @@ class AcquisitionObservation:
     def from_dict(cls, payload: dict) -> "AcquisitionObservation":
         return cls(
             label=str(payload.get("label", "")),
+            bank=payload.get("bank"),
             path_length_mm=float(payload["path_length_mm"]),
             gauge_volume_mm3=float(payload["gauge_volume_mm3"]),
             exposure_uamp=float(payload["exposure_uamp"]),
@@ -75,6 +80,33 @@ class MaterialAcquisitionProfile:
     mu_per_mm: Optional[float]
     log_scale: Optional[float]
     rms_log_residual: Optional[float]
+    bank_profiles: tuple["MaterialAcquisitionProfile", ...] = ()
+    requires_bank_assignment: bool = False
+
+    @property
+    def available_banks(self) -> tuple[int, ...]:
+        if self.requires_bank_assignment:
+            return ()
+        if self.bank_profiles:
+            return tuple(sorted(int(profile.bank_scope[-1]) for profile in self.bank_profiles))
+        return (int(self.bank_scope[-1]),) if self.bank_scope in ("Bank 1", "Bank 2") else ()
+
+    def for_bank(self, bank: Optional[int] = None) -> "MaterialAcquisitionProfile":
+        if self.requires_bank_assignment:
+            raise ValueError(f"{self.name}: assign legacy calibration measurements to banks in Manage Materials and refit before use.")
+        if bank is None:
+            if len(self.available_banks) != 1:
+                raise ValueError("Select Bank 1 or Bank 2 for this material.")
+            bank = self.available_banks[0]
+        if bank not in (1, 2):
+            raise ValueError("Select Bank 1 or Bank 2.")
+        if self.bank_profiles:
+            for profile in self.bank_profiles:
+                if profile.bank_scope == f"Bank {bank}":
+                    return profile
+        elif self.bank_scope == f"Bank {bank}":
+            return self
+        raise ValueError(f"{self.name} has no Bank {bank} calibration.")
 
     @property
     def path_range_mm(self) -> tuple[float, float]:
@@ -86,7 +118,11 @@ class MaterialAcquisitionProfile:
         path_length_mm: float,
         gauge_volume_mm3: float,
         target_uncertainty: float,
+        *, bank: Optional[int] = None,
     ) -> float:
+        calibration = self.for_bank(bank)
+        if calibration is not self:
+            return calibration.required_uamp(path_length_mm, gauge_volume_mm3, target_uncertainty)
         path_length_mm = float(path_length_mm)
         gauge_volume_mm3 = float(gauge_volume_mm3)
         target_uncertainty = float(target_uncertainty)
@@ -110,7 +146,10 @@ class MaterialAcquisitionProfile:
             log_value = float(self.log_scale) + float(self.mu_per_mm) * path_length_mm
         return float(math.exp(log_value) / (gauge_volume_mm3 * target_uncertainty**2))
 
-    def normalized_log_exposure_for_path(self, path_length_mm: float) -> float:
+    def normalized_log_exposure_for_path(self, path_length_mm: float, *, bank: Optional[int] = None) -> float:
+        calibration = self.for_bank(bank)
+        if calibration is not self:
+            return calibration.normalized_log_exposure_for_path(path_length_mm)
         path_length_mm = float(path_length_mm)
         if not math.isfinite(path_length_mm) or path_length_mm < 0.0:
             raise ValueError("Path length must be finite and non-negative.")
@@ -127,6 +166,9 @@ class MaterialAcquisitionProfile:
     def to_dict(self) -> dict:
         return {
             "name": self.name,
+            "schema_version": 2,
+            "bank_profiles": [profile.to_dict() for profile in self.bank_profiles],
+            "requires_bank_assignment": self.requires_bank_assignment,
             "uncertainty_metric": self.uncertainty_metric,
             "bank_scope": self.bank_scope,
             "exposure_unit": self.exposure_unit,
@@ -144,7 +186,17 @@ class MaterialAcquisitionProfile:
         )
         if not observations:
             raise ValueError("A material acquisition profile must contain observations.")
+        scope = str(payload.get("bank_scope", "Both banks independently")).strip()
+        legacy = payload.get("schema_version", 1) < 2
+        if legacy and scope in ("Bank 1", "Bank 2"):
+            observations = tuple(replace(item, bank=int(scope[-1])) for item in observations)
+        needs_assignment = bool(payload.get("requires_bank_assignment", False)) or (legacy and scope not in ("Bank 1", "Bank 2"))
+        children = tuple(cls.from_dict(item) for item in payload.get("bank_profiles", []))
+        if not legacy and scope == "Both banks independently" and not children:
+            needs_assignment = True
         return cls(
+            bank_profiles=children,
+            requires_bank_assignment=needs_assignment,
             name=str(payload["name"]).strip(),
             uncertainty_metric=str(payload.get("uncertainty_metric", "Microstrain uncertainty")).strip(),
             bank_scope=str(payload.get("bank_scope", "Both banks independently")).strip(),
@@ -170,9 +222,10 @@ def fit_material_acquisition_profile(
     observations: Sequence[AcquisitionObservation],
     *,
     uncertainty_metric: str = "Microstrain uncertainty",
-    bank_scope: str = "Both banks independently",
+    bank_scope: str = "Bank 1",
     exposure_unit: str = "uAmp",
     supplied_mu_per_mm: Optional[float] = None,
+    supplied_mu_by_bank: Optional[dict[int, Optional[float]]] = None,
 ) -> MaterialAcquisitionProfile:
     material_name = str(name).strip()
     if not material_name:
@@ -180,6 +233,31 @@ def fit_material_acquisition_profile(
     values = tuple(observations)
     if not values:
         raise ValueError("Add at least one calibration measurement.")
+    if bank_scope not in ("Both banks independently", "Bank 1", "Bank 2"):
+        raise ValueError("Choose Bank 1, Bank 2, or Both banks independently. Combined fit is no longer supported.")
+    if bank_scope == "Both banks independently":
+        if any(item.bank not in (1, 2) for item in values):
+            raise ValueError("Assign a Bank to every calibration measurement before fitting.")
+        if supplied_mu_per_mm is not None:
+            raise ValueError("Supply effective mu separately for each bank.")
+        children = []
+        for bank in (1, 2):
+            selected = tuple(item for item in values if item.bank == bank)
+            if not selected:
+                raise ValueError(f"Add at least one Bank {bank} calibration measurement.")
+            children.append(fit_material_acquisition_profile(
+                material_name, selected, uncertainty_metric=uncertainty_metric,
+                bank_scope=f"Bank {bank}", exposure_unit=exposure_unit,
+                supplied_mu_per_mm=(supplied_mu_by_bank or {}).get(bank)))
+        return MaterialAcquisitionProfile(
+            material_name, uncertainty_metric, bank_scope, exposure_unit, values,
+            "bank_specific", None, None, None, tuple(children))
+    bank = int(bank_scope[-1])
+    if any(item.bank not in (None, bank) for item in values):
+        raise ValueError(f"A Bank {bank} material cannot contain measurements from the other bank.")
+    values = tuple(replace(item, bank=bank) for item in values)
+    if supplied_mu_by_bank is not None:
+        supplied_mu_per_mm = supplied_mu_by_bank.get(bank)
     if supplied_mu_per_mm is not None:
         supplied_mu_per_mm = float(supplied_mu_per_mm)
         if not math.isfinite(supplied_mu_per_mm) or supplied_mu_per_mm < 0.0:
@@ -229,7 +307,9 @@ def estimate_missing_acquisition_value(
     gauge_volume_mm3: Optional[float],
     exposure_uamp: Optional[float],
     uncertainty: Optional[float],
+    bank: Optional[int] = None,
 ) -> tuple[str, float]:
+    profile = profile.for_bank(bank)
     values = {
         "path_length_mm": path_length_mm,
         "gauge_volume_mm3": gauge_volume_mm3,
@@ -244,8 +324,10 @@ def estimate_missing_acquisition_value(
         if value is None:
             raise ValueError(f"{name} is required.")
         number = float(value)
-        if not math.isfinite(number) or number <= 0.0:
-            raise ValueError(f"{name} must be positive.")
+        allow_zero = name == "Path length"
+        if not math.isfinite(number) or (number < 0.0 if allow_zero else number <= 0.0):
+            requirement = "non-negative" if allow_zero else "positive"
+            raise ValueError(f"{name} must be {requirement}.")
         return number
 
     missing_name = missing[0]
@@ -305,8 +387,30 @@ def save_material_acquisition_profiles(
     profiles: Sequence[MaterialAcquisitionProfile],
 ) -> None:
     payload = {
-        "version": 1,
+        "version": 2,
         "profiles": [profile.to_dict() for profile in sorted(profiles, key=lambda item: item.name.casefold())],
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def predict_bank_exposures(profile, path_lengths_mm, gauge_volume_mm3, target_uncertainty):
+    """Return each bank's exposure and an explanation for unavailable values."""
+    values, errors = [], []
+    for bank, path in enumerate(path_lengths_mm, 1):
+        try:
+            value = profile.required_uamp(path, gauge_volume_mm3, target_uncertainty, bank=bank)
+        except ValueError as exc:
+            values.append(None)
+            errors.append(str(exc))
+        else:
+            values.append(value)
+            errors.append("")
+    return tuple(values), tuple(errors)
+
+
+def required_exposure_both_banks(profile, bank_1_path_mm, bank_2_path_mm, gauge_volume_mm3, target_uncertainty):
+    """Independent targets with a shared exposure; never a combined fit."""
+    values = tuple(profile.required_uamp(path, gauge_volume_mm3, target_uncertainty, bank=bank)
+                   for bank, path in enumerate((bank_1_path_mm, bank_2_path_mm), 1))
+    return values, max(values)
