@@ -6540,7 +6540,7 @@ class MainWindow(QMainWindow):
             ("show_sample_triad_checkbox", "triad", "Show sample triad", True, self.on_overlay_visibility_changed),
             ("show_theodolite_sight_line_checkbox", "sight", "Show sight line", True, self.on_overlay_visibility_changed),
             ("show_diffraction_vectors_checkbox", "diffraction_vectors", "Show diffraction vectors", True, self.on_overlay_visibility_changed),
-            ("show_path_lengths_checkbox", "path_lengths", "Show path lengths (red segments and bank averages)", True, self.on_overlay_visibility_changed),
+            ("show_path_lengths_checkbox", "path_lengths", "Show path lengths (solid material routes and bank values)", True, self.on_overlay_visibility_changed),
         ]
         for attribute_name, icon_kind, tooltip, checked, slot in toggle_specs:
             button = make_toolbar_toggle_button(icon_kind, tooltip, checked, slot)

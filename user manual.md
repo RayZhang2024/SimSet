@@ -22,8 +22,8 @@ The Plan tab contains:
 
 - A left control panel for files, setup values, manual placement, and live stage pose.
 - A 3D instrument view for the sample, stage, beam, detectors, points, and path overlays.
-- A measurement table for fitted feature-point correspondences.
-- A prediction table for target model points, calculated stage readouts, path lengths, and exposure estimates.
+- An Alignment points table for fitted feature-point correspondences.
+- A Measurement points table for target model points, calculated stage readouts, path lengths, and exposure estimates.
 
 ## Basic Workflow
 
@@ -128,9 +128,9 @@ Common controls:
 - Compute detector map: calculate the imaging detector path-length map for the current setup.
 - Export detector map: save the current detector map as FITS or TIFF.
 
-## Prediction Table
+## Measurement Points Table
 
-The prediction table is used for planned measurement points.
+The Measurement points tab contains the table of planned measurement points.
 
 The right end of the prediction toolbar shows **Estimated overall time** in hours: total planned UAmp divided by the **Time estimate divisor** (default 80 UAmp/hour) in Settings > Prediction time estimate. Both-bank scans use the larger bank exposure for each point because the banks collect simultaneously; a single-bank material uses its calibrated bank. The total uses the displayed planned exposures, including the 5% margin. The divisor is saved in the project, and changing it updates the estimate without recalculating predictions. If any required row exposure is missing or unavailable, the overall estimate shows a dash until valid predictions are available.
 
