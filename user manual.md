@@ -1,6 +1,6 @@
-# SimSet Placement Tab User Manual
+# SimSet Plan Tab User Manual
 
-This manual covers only the Placement tab in SimSet. The Placement tab is used to load a sample model, fit the model position from measured feature points, inspect the sample in the instrument view, estimate path lengths and exposure values, and create placement output files.
+This manual covers only the Plan tab in SimSet. The Plan tab is used to load a sample model, fit the model position from measured feature points, inspect the sample in the instrument view, estimate path lengths and exposure values, and create placement output files.
 
 ## Start the App
 
@@ -16,9 +16,9 @@ You can also load files at startup:
 .\.venv\Scripts\python .\gui_app.py --csv .\example_measurements.csv --mesh .\model\2_thin_pipe.stl
 ```
 
-## Placement Tab Layout
+## Plan Tab Layout
 
-The Placement tab contains:
+The Plan tab contains:
 
 - A left control panel for files, setup values, manual placement, and live stage pose.
 - A 3D instrument view for the sample, stage, beam, detectors, points, and path overlays.
@@ -40,13 +40,13 @@ The Placement tab contains:
 
 Use File > Load mesh/SAT or the Load mesh/SAT toolbar button.
 
-Supported inputs include STL and common mesh formats such as PLY, OBJ, OFF, GLB, and GLTF. Simple polyhedral ACIS SAT files can also load. Curved or complex SAT files must be converted to STL first because the Placement tab needs triangle mesh geometry for ray tracing, clipping, and path-length calculations.
+Supported inputs include STL and common mesh formats such as PLY, OBJ, OFF, GLB, and GLTF. Simple polyhedral ACIS SAT files can also load. Curved or complex SAT files must be converted to STL first because the Plan tab needs triangle mesh geometry for ray tracing, clipping, and path-length calculations.
 
 After loading a model, the 3D view shows the sample in the current placement state. If no fit or manual placement is active, the model is shown in its model-coordinate position.
 
 ## Setup Geometry
 
-Open the setup/instrument controls from the Placement tab settings if you need to edit full geometry values.
+Open the setup/instrument controls from the Plan tab settings if you need to edit full geometry values.
 
 Important values:
 
@@ -154,7 +154,7 @@ Typical prediction workflow:
 
 Generating stage readouts requires a fitted transform or enabled manual placement. Generating path lengths also requires a loaded mesh and a valid placed sample.
 
-**Path Optimisation**, beside Create scan file, is off by default. When enabled, Generate readouts, paths & UAmp compares the current Omega and its 180-degree counterpart (for example -45/135 or 45/-135) for every point. It selects one complete pose per row: paths and bank-specific exposures always belong to the same angle. For a two-bank material the objective is the larger bank exposure; a single-bank material uses its calibrated bank.
+**Path Optimisation**, beside Create scan file, is off by default. When enabled, Generate readouts, paths & UAmp compares the current Omega and its 180-degree counterpart (for example -45/135 or 45/-135) for every point. It selects one complete pose per row: paths and bank-specific exposures always belong to the same angle. The target selector beside the checkbox offers **Both paths**, **Path 1 only**, and **Path 2 only**. Both paths uses the larger exposure across calibrated banks; a single-bank material uses its calibrated bank. Path 1 only chooses Omega using UAmp1, while Path 2 only uses UAmp2. An explicitly selected bank must have a calibration. Both path lengths still come from one selected angle, so improving the chosen bank may worsen the other bank. For Path 1 only, UAmp2 is shown as N/A; for Path 2 only, UAmp1 is N/A. Scan export fixes the bank to the generated single-path target, and the overall time estimate sums only that bank's planned exposures. These choices are attached to generated results and preserved in CSV/project files, rather than inferred from a subsequently changed UI control. The target is saved with the project; changing it with optimisation enabled automatically updates existing predictions.
 
 If the difference between the two requirements is **1 UAmp or less**, the row retains the previous row's selected Omega. The first row retains the current Omega within that tolerance. Larger differences select the lower required exposure. The calculation adds a 5% planning margin to each bank's predicted exposure. The optimisation comparison uses those margin-adjusted values before rounding; the table and scan exposure values are then rounded up to the next 0.1 UAmp and shown with one decimal place. Saving, loading and exporting existing results do not apply the margin again. This follows table order and reduces unnecessary rotations rather than globally optimising the scan sequence.
 
@@ -183,7 +183,7 @@ If Estimate UAmp fails, check that Path 1 and Path 2 have already been generated
 
 ## Save and Export
 
-Available Placement outputs:
+Available Plan outputs:
 
 - Save Project: saves the current setup, mesh, placement, tables, view settings, and profiles to a `.simsetup` project.
 - Load Project: restores a saved `.simsetup` project.
@@ -223,3 +223,15 @@ Create scan file failed:
 
 - Prediction stage readouts are missing.
 - UAmp values are missing. Run Estimate UAmp first.
+
+**Settings > Appearance** lets you choose the sample model colour and transparency (0% opaque, 100% invisible). The default is light blue with 70% transparency, consistently across placement methods. Changes apply immediately without recalculating paths or predictions. Appearance is saved with the project; older projects use these defaults.
+
+The placement toolbar axis views (+/-X, +/-Y, +/-Z) and isometric view automatically centre and fit the sample to the current viewport, including perspective and parallel projection. Stage, beam and detector extents do not shrink the sample. Without a model the overview remains available; the theodolite view retains its physical camera position.
+
+Navigation tabs are **Plan**, **Model**, **Fitting**, and **Stress**. Plan contains **Alignment points** and **Measurement points**. The selected tab has a light blue background, bold dark blue text, and a blue accent border.
+
+The **L** button on the Plan view toolbar toggles path lines and labels (also available in View > Show Path Length Overlays). Incoming paths are orange, Bank 1 red, and Bank 2 purple. Lines are world-anchored foreground overlays, visible through the sample surface and updated as the camera or sample moves. Only solid in-material centre-ray segments are drawn. Routes lying on a sample face are retained using surface-intersection tracing with a small mesh-precision tolerance. Air gaps and directions outside the material are omitted. If a centre ray misses material, its numerical bank label can still be shown without drawing a route. The incoming route ends at the measurement point. Labels remain **Bank 1 path** and **Bank 2 path** and report total incident-plus-outgoing angular-average lengths. Temporary centre-path values are marked “average pending” until calculation finishes. Detector visibility is independent of path visibility.
+
+New projects use a default stage offset Z of **-300 mm**. Loading a project retains its saved stage offset and transparency.
+
+Prediction path averages are cached at full precision for each point and Omega during the session. Changing Path Optimisation or its target automatically updates existing predictions and reuses these paths. Enabling optimisation for the first time calculates only any missing 180-degree counterparts. Changing material, uncertainty or gauge volume recalculates exposures from the cached paths. Mesh geometry, placement, pivot, slit position, detector geometry or angular sampling changes require new path calculations. The cache contains scalar averages rather than full detector maps; it is not restored from rounded CSV/table values or saved across app sessions.
