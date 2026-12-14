@@ -13,8 +13,9 @@ PREDICTION_UAMP_COLUMNS = (10, 11)
 PREDICTION_READ_ONLY_COLUMNS = frozenset(range(7, 12))
 
 
-def load_prediction_csv_rows(path: Path, format_numeric=str):
+def load_prediction_csv_rows(path: Path, format_numeric=str, *, include_target=False):
     rows = []
+    result_targets = set()
     with path.open('r', newline='', encoding='utf-8-sig') as handle:
         reader = csv.DictReader(handle)
         if reader.fieldnames is None:
@@ -49,8 +50,20 @@ def load_prediction_csv_rows(path: Path, format_numeric=str):
             # Legacy CSV files lack an orientation for their generated values.
             # Keep model inputs and require regeneration rather than guess it.
             generated = [numeric(key) for key in PREDICTION_CSV_HEADERS[4:]] if text('omega') else [''] * 8
+            if text('omega'):
+                target = text('optimisation_target') or 'both'
+                if target not in ('both', 'path1', 'path2'):
+                    raise ValueError(f"Row {index}: unsupported optimisation target.")
+                result_targets.add(target)
+                if target == 'path1':
+                    generated[-1] = 'N/A'
+                elif target == 'path2':
+                    generated[-2] = 'N/A'
             rows.append(tuple(row + generated))
-    return rows
+    if len(result_targets) > 1:
+        raise ValueError("Prediction CSV contains mixed optimisation targets. Import one target at a time or regenerate a single scan plan.")
+    target = next(iter(result_targets), None)
+    return (rows, target) if include_target else rows
 
 
 def migrate_project_prediction_rows(rows, saved_omega):

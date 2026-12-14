@@ -15,7 +15,7 @@ import numpy as np
 import pyvista as pv
 import trimesh
 from PyQt5.QtCore import QEvent, QPointF, QRect, QSize, Qt, QTimer
-from PyQt5.QtGui import QColor, QFont, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PyQt5.QtGui import QColor, QFont, QFontMetrics, QIcon, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
@@ -23,6 +23,7 @@ from PyQt5.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QColorDialog,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -50,6 +51,7 @@ from PyQt5.QtWidgets import (
     QSplitter,
     QStatusBar,
     QTabWidget,
+    QTabBar,
     QTableWidget,
     QTableWidgetItem,
     QToolButton,
@@ -109,9 +111,12 @@ from placement_fit import (
 from auto_realign import AutoRealignError, estimate_auto_realign, triangulated_faces
 from corner_detection import CornerDetectionError, detect_surface_corners
 from scene_tasks import SceneTask
+from path_overlay import set_world_path_lines, trace_material_route
+from camera_fitting import fit_sample_camera
+from prediction_path_cache import PredictionPathCache, path_geometry_key
 from prediction_summary import estimate_prediction_time
 from path_sampling import DEFAULT_PATH_SAMPLING_STEP, PATH_SAMPLING_PRESETS, diffraction_sampling_axes, sampling_ray_count
-from path_optimisation import PredictionPose, normalise_omega, omega_pair, choose_prediction_pose
+from path_optimisation import PredictionPose, normalise_omega, omega_pair, choose_prediction_pose, OPTIMISATION_TARGETS, optimisation_banks
 from prediction_io import (
     PREDICTION_TABLE_HEADERS, PREDICTION_CSV_HEADERS, PREDICTION_OMEGA_COLUMN,
     PREDICTION_PATH_COLUMNS, PREDICTION_UAMP_COLUMNS, PREDICTION_READ_ONLY_COLUMNS,
@@ -282,6 +287,28 @@ def apply_application_ui_font(app: QApplication, point_size: float = DEFAULT_UI_
     else:
         font.setPointSize(int(round(target_size)))
     app.setFont(font)
+
+
+class NavigationTabBar(QTabBar):
+    """Reserve text space for the selected bold label, including rotated tabs."""
+    def tabSizeHint(self, index: int) -> QSize:
+        size = super().tabSizeHint(index)
+        normal = QFont(self.font())
+        normal.setBold(False)
+        bold = QFont(normal)
+        bold.setBold(True)
+        text = self.tabText(index)
+        extra = max(0, QFontMetrics(bold).horizontalAdvance(text)
+                    - QFontMetrics(normal).horizontalAdvance(text)) + 4
+        if self.shape() in (QTabBar.RoundedWest, QTabBar.RoundedEast,
+                            QTabBar.TriangularWest, QTabBar.TriangularEast):
+            size.setHeight(max(size.height() + extra, QFontMetrics(bold).horizontalAdvance(text) + 16))
+        else:
+            size.setWidth(max(size.width() + extra, QFontMetrics(bold).horizontalAdvance(text) + 20))
+        return size
+
+    def minimumTabSizeHint(self, index: int) -> QSize:
+        return self.tabSizeHint(index)
 
 
 class NoWheelDoubleSpinBox(QDoubleSpinBox):
@@ -2547,7 +2574,7 @@ class PointPickerPanel(QWidget):
         points_layout.addWidget(self.points_table)
         controls_layout.addWidget(points_group, stretch=1)
 
-        self.status_label = QLabel("Load a mesh from this tab or the Placement tab, then use the plane or direct coordinates to add model points.")
+        self.status_label = QLabel("Load a mesh from this tab or the Plan tab, then use the plane or direct coordinates to add model points.")
         self.status_label.setWordWrap(True)
         controls_layout.addWidget(self.status_label)
         self.live_coordinate_label = QLabel("Cursor: -")
@@ -2753,7 +2780,7 @@ class PointPickerPanel(QWidget):
 
     def open_mesh_tools_dialog(self) -> None:
         if self.model_mesh is None or self.model_mesh.n_points == 0:
-            QMessageBox.warning(self, "No mesh", "Load a mesh in the Pick Point tab before using mesh tools.")
+            QMessageBox.warning(self, "No mesh", "Load a mesh in the Model tab before using mesh tools.")
             return
 
         mesh_bounds = np.asarray(self.model_mesh.bounds, dtype=float)
@@ -2881,7 +2908,7 @@ class PointPickerPanel(QWidget):
                 + "\n\n"
                 + format_mesh_repair_diagnostics("After repair", after_diagnostics)
             )
-            self.status_label.setText("Applied repaired mesh to the Pick Point viewer.")
+            self.status_label.setText("Applied repaired mesh to the Model viewer.")
 
         def save_repaired_mesh() -> None:
             mesh_to_save = repaired_mesh if repaired_mesh is not None else self.model_mesh
@@ -4441,6 +4468,7 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self.tab_menu_stack)
         self.main_tabs = QTabWidget()
         self.main_tabs.setTabPosition(QTabWidget.West)
+        self.style_navigation_tabs(self.main_tabs, "left")
         main_layout.addWidget(self.main_tabs, stretch=1)
 
         placement_tab = QWidget()
@@ -4527,6 +4555,7 @@ class MainWindow(QMainWindow):
         self.bottom_splitter.addWidget(view_panel)
 
         self.tables_tabs = QTabWidget()
+        self.style_navigation_tabs(self.tables_tabs, "top")
         self.tables_tabs.setMinimumWidth(0)
         self.tables_tabs.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         measurement_section = self._build_measurement_section()
@@ -4534,8 +4563,10 @@ class MainWindow(QMainWindow):
         for section in (measurement_section, prediction_section):
             section.setMinimumWidth(0)
             section.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.tables_tabs.addTab(measurement_section, "Feature Points")
-        self.tables_tabs.addTab(prediction_section, "Predictions")
+        self.tables_tabs.addTab(measurement_section, "Alignment points")
+        self.tables_tabs.addTab(prediction_section, "Measurement points")
+        self.tables_tabs.setTabToolTip(0, "Alignment points for fitting the model-to-stage transform.")
+        self.tables_tabs.setTabToolTip(1, "Predicted stage readouts, path lengths and UAmp from model coordinates.")
         self.tables_tabs.currentChanged.connect(self.on_tables_tab_changed)
 
         self.bottom_splitter.addWidget(self.tables_tabs)
@@ -4546,13 +4577,14 @@ class MainWindow(QMainWindow):
         self.top_splitter.setStretchFactor(1, 1)
 
         point_picker_tab = self._build_point_picker_tab()
+        self.point_picker_tab = point_picker_tab
         diffraction_tab = self._build_diffraction_tab()
         stress_tab = self._build_stress_tab()
 
-        self.main_tabs.addTab(placement_tab, "Placement")
-        self.main_tabs.addTab(point_picker_tab, "Pick Point")
-        self.main_tabs.addTab(diffraction_tab, "Diffraction")
-        self.main_tabs.addTab(stress_tab, "Residual Stress")
+        self.main_tabs.addTab(placement_tab, "Plan")
+        self.main_tabs.addTab(point_picker_tab, "Model")
+        self.main_tabs.addTab(diffraction_tab, "Fitting")
+        self.main_tabs.addTab(stress_tab, "Stress")
         self._build_top_tab_menus(diffraction_tab)
         self.main_tabs.currentChanged.connect(self._sync_top_tab_menu)
         self._sync_top_tab_menu(self.main_tabs.currentIndex())
@@ -4622,31 +4654,26 @@ class MainWindow(QMainWindow):
         *,
         color: str,
         text_color: str,
+        label_anchor: Optional[np.ndarray] = None,
     ) -> None:
         display_segments = list(segments)
-        if not display_segments:
-            if getattr(self, attr_name) is not None:
-                self.plotter.remove_actor(actor_name, render=False)
-                setattr(self, attr_name, None)
-            if label_name is not None:
-                self.plotter.remove_actor(label_name, render=False)
-            return
-
-        self.set_or_add_mesh(
-            attr_name,
-            make_multi_line_polydata(display_segments),
-            actor_name,
-            color=color,
-            line_width=6,
-            render_lines_as_tubes=True,
-        )
+        mesh = set_world_path_lines(self.plotter, actor_name, display_segments, color, width=5)
+        setattr(self, attr_name, mesh)
         if label_name is None:
             return
         if not label:
             self.plotter.remove_actor(label_name, render=False)
             return
-        longest_segment = max(display_segments, key=lambda segment: float(np.linalg.norm(segment[1] - segment[0])))
-        label_position = (np.asarray(longest_segment[0], dtype=float) + np.asarray(longest_segment[1], dtype=float)) / 2.0
+        if display_segments:
+            longest_segment = max(display_segments, key=lambda segment: float(np.linalg.norm(segment[1] - segment[0])))
+            label_position = (np.asarray(longest_segment[0], dtype=float) + np.asarray(longest_segment[1], dtype=float)) / 2.0
+        elif label_anchor is not None:
+            # A centre ray can miss the mesh at an edge/hole while sampled rays
+            # still produce a valid average. Keep the value without inventing a line.
+            label_position = np.asarray(label_anchor, dtype=float)
+        else:
+            self.plotter.remove_actor(label_name, render=False)
+            return
         self.plotter.remove_actor(label_name, render=False)
         self.plotter.add_point_labels(
             pv.PolyData(np.array([label_position], dtype=float)),
@@ -4669,29 +4696,27 @@ class MainWindow(QMainWindow):
 
     def _update_diffraction_path_visuals(
         self,
-        show_diffraction_detectors: bool,
+        show_path_lengths: bool,
         pivot: np.ndarray,
         slit_origin: np.ndarray,
         bank_geometries: Sequence[Tuple[str, dict, str, str, str, str, str]],
         bank_states: Optional[Sequence[dict]] = None,
     ) -> None:
         if (
-            not show_diffraction_detectors
+            not show_path_lengths
             or self.model_world_mesh is None
             or self.model_world_mesh.n_points == 0
         ):
             self._remove_diffraction_path_visuals()
             return
 
-        evaluator = self._scene_distance_evaluator(self.model_world_mesh)
-        incoming_path_length, incoming_segments = compute_segment_path_length(
-            self.model_world_mesh,
-            slit_origin,
-            pivot,
-            signed_distance_evaluator=evaluator,
-        )
-        if not incoming_segments:
-            incoming_segments = line_mesh_intersection_segments(self.model_world_mesh, slit_origin, pivot)
+        # Trace the calculation mesh, not the display copy modified by rendering.
+        route_mesh = self.build_current_model_world_mesh()
+        if route_mesh is None:
+            route_mesh = self.model_world_mesh
+        evaluator = self._scene_distance_evaluator(route_mesh)
+        incoming_segments = trace_material_route(route_mesh, slit_origin, pivot, signed_distance_evaluator=evaluator)
+        incoming_path_length = sum(float(np.linalg.norm(end - start)) for start, end in incoming_segments)
         self._set_diffraction_path_visual(
             "diffraction_incident_path_mesh",
             "diffraction_incident_path",
@@ -4699,28 +4724,20 @@ class MainWindow(QMainWindow):
             "",
             incoming_path_length,
             incoming_segments,
-            color="#dc2626",
-            text_color="#8f1d1d",
+            color="#e67700",
+            text_color="#a65300",
         )
         state_list = list(bank_states or [])
         for index, (attr_name, geometry, actor_name, label_name, label, color, text_color) in enumerate(bank_geometries):
-            outgoing_path_length, outgoing_segments = compute_segment_path_length(
-                self.model_world_mesh,
-                pivot,
-                np.asarray(geometry["center"], dtype=float),
-                signed_distance_evaluator=evaluator,
-            )
-            if not outgoing_segments:
-                outgoing_segments = line_mesh_intersection_segments(
-                    self.model_world_mesh,
-                    pivot,
-                    np.asarray(geometry["center"], dtype=float),
-                )
+            outgoing_segments = trace_material_route(route_mesh, pivot, np.asarray(geometry["center"], dtype=float),
+                                                       signed_distance_evaluator=evaluator)
+            outgoing_path_length = sum(float(np.linalg.norm(end - start)) for start, end in outgoing_segments)
             display_path_length = incoming_path_length + outgoing_path_length
-            if not state_list:
+            state = state_list[index] if index < len(state_list) else None
+            if state is None:
                 label = label.replace(" path", " centre path (average pending)")
-            if index < len(state_list) and state_list[index] is not None:
-                display_path_length = float(state_list[index]["average_length"])
+            else:
+                display_path_length = float(state["average_length"])
             self._set_diffraction_path_visual(
                 attr_name,
                 actor_name,
@@ -4730,6 +4747,8 @@ class MainWindow(QMainWindow):
                 outgoing_segments,
                 color=color,
                 text_color=text_color,
+                label_anchor=pivot + normalized(np.asarray(geometry["center"], dtype=float) - pivot)
+                    * max(float(self.model_world_mesh.length) * 0.12, 1.0),
             )
 
     def _apply_initial_splitter_sizes(self) -> None:
@@ -4795,6 +4814,34 @@ class MainWindow(QMainWindow):
         for column in range(column_count):
             table.setColumnWidth(column, column_width)
 
+    @staticmethod
+    def style_navigation_tabs(tabs: QTabWidget, accent_edge: str) -> None:
+        bar = NavigationTabBar(tabs)
+        bar.setShape(tabs.tabBar().shape())
+        tabs.setTabBar(bar)
+        bar.setExpanding(False)
+        bar.setElideMode(Qt.ElideNone)
+        bar.setUsesScrollButtons(True)
+        bar.setStyleSheet("""
+            QTabBar::tab {
+                background-color: #f3f4f6;
+                color: #374151;
+                border: 1px solid #d7dee8;
+                padding: 3px 7px;
+            }
+            QTabBar::tab:hover:!selected {
+                background-color: #e8f0fb;
+            }
+            QTabBar::tab:selected {
+                background-color: #dbeafe;
+                color: #174b87;
+                font-weight: bold;
+            }
+        """ + f"""
+            QTabBar::tab {{ border-{accent_edge}: 3px solid transparent; }}
+            QTabBar::tab:selected {{ border-{accent_edge}: 3px solid #2471c8; }}
+        """)
+
     def _build_top_tab_menus(self, diffraction_tab: QWidget) -> None:
         if self.tab_menu_stack is None:
             return
@@ -4844,10 +4891,10 @@ class MainWindow(QMainWindow):
             self._populate_placement_view_menu(view_menu)
             self._add_tab_menu_action(
                 about_menu,
-                "About Placement",
+                "About Plan",
                 lambda: self.show_tab_about(
-                    "Placement",
-                    "Use Placement to load a sample mesh, fit or manually set the model-to-stage transform, "
+                    "Plan",
+                    "Use Plan to load a sample mesh, fit or manually set the model-to-stage transform, "
                     "inspect the instrument view, and export placement outputs.",
                 ),
             )
@@ -4857,10 +4904,10 @@ class MainWindow(QMainWindow):
             self._populate_pick_point_view_menu(view_menu)
             self._add_tab_menu_action(
                 about_menu,
-                "About Pick Point",
+                "About Model",
                 lambda: self.show_tab_about(
-                    "Pick Point",
-                    "Use Pick Point to load a mesh, define a slice plane, pick model coordinates, and save the "
+                    "Model",
+                    "Use Model to load a mesh, define a slice plane, pick model coordinates, and save the "
                     "picked points as CSV.",
                 ),
             )
@@ -4872,10 +4919,10 @@ class MainWindow(QMainWindow):
             about_menu.addSeparator()
             self._add_tab_menu_action(
                 about_menu,
-                "About Residual Stress",
+                "About Stress",
                 lambda: self.show_tab_about(
-                    "Residual Stress",
-                    "Use Residual Stress to enter lattice parameters and D0 values, calculate microstrain and "
+                    "Stress",
+                    "Use Stress to enter lattice parameters and D0 values, calculate microstrain and "
                     "3D stress, and save the table as CSV.",
                 ),
             )
@@ -4956,7 +5003,7 @@ class MainWindow(QMainWindow):
             ("Show Gauge Volume", "show_gauge_volume_checkbox"),
             ("Show Imaging Detector", "show_imaging_detector_checkbox"),
             ("Show Diffraction Detectors", "show_diffraction_detectors_checkbox"),
-            ("Show Feature Points", "show_feature_points_checkbox"),
+            ("Show Alignment Points", "show_feature_points_checkbox"),
             ("Show Prediction Points", "show_prediction_points_checkbox"),
             ("Show Sample Triad", "show_sample_triad_checkbox"),
             ("Show Theodolite Sight Line", "show_theodolite_sight_line_checkbox"),
@@ -5357,6 +5404,22 @@ class MainWindow(QMainWindow):
         help_label.setWordWrap(True)
         appearance_layout.addRow(help_label)
 
+        self.model_colour = "#89b4fa"
+        self.model_colour_button = QPushButton()
+        self.model_colour_button.setObjectName("modelColour")
+        self.model_colour_button.clicked.connect(self.choose_model_colour)
+        self.refresh_model_colour_button()
+        appearance_layout.addRow("Model colour", self.model_colour_button)
+        self.model_transparency_spin = NoWheelDoubleSpinBox()
+        self.model_transparency_spin.setObjectName("modelTransparency")
+        self.model_transparency_spin.setDecimals(0)
+        self.model_transparency_spin.setRange(0, 100)
+        self.model_transparency_spin.setSuffix(" %")
+        self.model_transparency_spin.setValue(70)
+        self.model_transparency_spin.setToolTip("0% is fully opaque; 100% is invisible. Applies only to the sample model.")
+        self.model_transparency_spin.valueChanged.connect(self.apply_model_appearance)
+        appearance_layout.addRow("Model transparency", self.model_transparency_spin)
+
         layout.addWidget(appearance_group)
         sampling_group = QGroupBox("Path calculation")
         sampling_layout = QFormLayout(sampling_group)
@@ -5393,11 +5456,36 @@ class MainWindow(QMainWindow):
         layout.addStretch(1)
         return content
 
+    def refresh_model_colour_button(self):
+        colour = QColor(self.model_colour)
+        foreground = "black" if colour.lightnessF() > 0.5 else "white"
+        self.model_colour_button.setText(colour.name())
+        self.model_colour_button.setStyleSheet(
+            f"QPushButton {{ background-color: {colour.name()}; color: {foreground}; }}"
+        )
+
+    def choose_model_colour(self):
+        colour = QColorDialog.getColor(QColor(self.model_colour), self, "Model colour")
+        if colour.isValid():
+            self.model_colour = colour.name()
+            self.refresh_model_colour_button()
+            self.apply_model_appearance()
+
+    def apply_model_appearance(self, *_args):
+        if getattr(self, "_closing_scene", False) or self.plotter is None:
+            return
+        actor = self.plotter.renderer.actors.get("sample_model")
+        if actor is not None:
+            colour = QColor(self.model_colour)
+            actor.GetProperty().SetColor(colour.redF(), colour.greenF(), colour.blueF())
+            actor.GetProperty().SetOpacity(1.0 - self.model_transparency_spin.value() / 100.0)
+            self.plotter.render()
+
     def _build_settings_dialog(self) -> QDialog:
         dialog = QDialog(self)
         dialog.setWindowTitle("Settings")
         dialog.setModal(False)
-        resize_dialog_to_available_screen(dialog, 520, 470)
+        resize_dialog_to_available_screen(dialog, 560, 600)
 
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -5521,7 +5609,7 @@ class MainWindow(QMainWindow):
         self.stage_size_z = make_spin_box(50.0, 1.0, 100000.0)
         self.stage_offset_x = make_spin_box(0.0, -100000.0, 100000.0)
         self.stage_offset_y = make_spin_box(0.0, -100000.0, 100000.0)
-        self.stage_offset_z = make_spin_box(-100.0, -100000.0, 100000.0)
+        self.stage_offset_z = make_spin_box(-300.0, -100000.0, 100000.0)
 
         for widget in (
             self.pivot_x,
@@ -6452,13 +6540,11 @@ class MainWindow(QMainWindow):
             ("show_sample_triad_checkbox", "triad", "Show sample triad", True, self.on_overlay_visibility_changed),
             ("show_theodolite_sight_line_checkbox", "sight", "Show sight line", True, self.on_overlay_visibility_changed),
             ("show_diffraction_vectors_checkbox", "diffraction_vectors", "Show diffraction vectors", True, self.on_overlay_visibility_changed),
-            ("show_path_lengths_checkbox", "path_lengths", "Show path length overlays", True, self.on_overlay_visibility_changed),
+            ("show_path_lengths_checkbox", "path_lengths", "Show path lengths (solid material routes and bank values)", True, self.on_overlay_visibility_changed),
         ]
         for attribute_name, icon_kind, tooltip, checked, slot in toggle_specs:
             button = make_toolbar_toggle_button(icon_kind, tooltip, checked, slot)
             setattr(self, attribute_name, button)
-            if attribute_name == "show_path_lengths_checkbox":
-                continue
             layout.addWidget(button)
         layout.addStretch(1)
         self.sync_view_button_states()
@@ -6528,7 +6614,6 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(section)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
-        layout.addWidget(self._build_section_title("Feature points for transform fit"))
         layout.addWidget(self._build_measurement_toolbar())
         self.measurement_table = self._build_measurement_table()
         layout.addWidget(self.measurement_table)
@@ -6589,10 +6674,21 @@ class MainWindow(QMainWindow):
         self.path_optimisation_checkbox.setToolTip(
             "Compare current Omega with its 180-degree counterpart in row order. "
             "Minimise shared UAmp (or the calibrated bank), including a 5% margin; within 1 UAmp keep the previous row's angle. "
-            "Regenerate predictions after changing this option."
+            "Existing predictions update automatically; previously calculated paths are reused."
         )
-        self.path_optimisation_checkbox.toggled.connect(lambda _checked: self.clear_prediction_generated_values())
+        self.path_optimisation_checkbox.toggled.connect(self.on_path_optimisation_changed)
         layout.addWidget(self.path_optimisation_checkbox)
+        self.path_optimisation_target_combo = NoWheelComboBox()
+        self.path_optimisation_target_combo.setObjectName("pathOptimisationTarget")
+        for label, target in OPTIMISATION_TARGETS:
+            self.path_optimisation_target_combo.addItem(label, target)
+        self.path_optimisation_target_combo.setEnabled(False)
+        self.path_optimisation_target_combo.setToolTip(
+            "Choose which bank determines Omega. Both paths minimises the larger UAmp across calibrated banks; "
+            "Path 1 or Path 2 uses only that bank's UAmp. Both banks' results still come from the selected angle."
+        )
+        self.path_optimisation_target_combo.currentIndexChanged.connect(self.on_path_optimisation_target_changed)
+        layout.addWidget(self.path_optimisation_target_combo)
         layout.addStretch(1)
         self.prediction_time_label = QLabel("Estimated overall time: 0.00 h")
         self.prediction_time_label.setObjectName("predictionTimeEstimate")
@@ -6615,7 +6711,6 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(section)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
-        layout.addWidget(self._build_section_title("Predicted stage readouts from model coordinates"))
         layout.addWidget(self._build_prediction_toolbar())
         self.prediction_table = self._build_prediction_table()
         layout.addWidget(self.prediction_table)
@@ -7084,6 +7179,49 @@ class MainWindow(QMainWindow):
         item.setText(normalized)
         self.measurement_table.blockSignals(was_blocked)
 
+    def restore_prediction_result_target(self, target):
+        if target not in (None, "both", "path1", "path2"):
+            raise ValueError("Unsupported generated prediction target.")
+        self._prediction_result_target = target
+        if target not in ("path1", "path2"):
+            return
+        excluded_column = PREDICTION_UAMP_COLUMNS[1 if target == "path1" else 0]
+        description = "Path 1 only" if target == "path1" else "Path 2 only"
+        signals_blocked = self.prediction_table.blockSignals(True)
+        try:
+            for row in range(self.prediction_table.rowCount()):
+                omega = self.prediction_table.item(row, PREDICTION_OMEGA_COLUMN)
+                if omega is not None and omega.text().strip():
+                    item = self.prediction_table.item(row, excluded_column)
+                    if item is not None:
+                        item.setText("N/A")
+                        item.setToolTip(f"Excluded: {description} optimisation selected.")
+        finally:
+            self.prediction_table.blockSignals(signals_blocked)
+
+    def on_path_optimisation_changed(self, checked):
+        self.path_optimisation_target_combo.setEnabled(checked)
+        self.refresh_prediction_optimisation()
+
+    def on_path_optimisation_target_changed(self, _index):
+        if self.path_optimisation_checkbox.isChecked():
+            self.refresh_prediction_optimisation()
+
+    def refresh_prediction_optimisation(self):
+        # Replan existing results automatically. Empty/input-only tables still
+        # wait for Generate, and no cache entry is derived from rounded cells.
+        had_results = any(
+            self.prediction_table.item(row, PREDICTION_OMEGA_COLUMN) is not None
+            and self.prediction_table.item(row, PREDICTION_OMEGA_COLUMN).text().strip()
+            for row in range(self.prediction_table.rowCount())
+        )
+        running = getattr(self, "_prediction_job", None) is not None
+        if running:
+            self._cancel_prediction_job()
+        self.clear_prediction_generated_values()
+        if (had_results or running) and self.model_mesh is not None:
+            self.generate_prediction_outputs()
+
     def schedule_prediction_time_estimate(self, *_args):
         timer = getattr(self, "_prediction_time_timer", None)
         if timer is not None and not getattr(self, "_closing_scene", False) and not timer.isActive():
@@ -7099,7 +7237,8 @@ class MainWindow(QMainWindow):
         divisor_widget = getattr(self, "time_estimate_divisor", None)
         divisor = divisor_widget.value() if divisor_widget is not None else 80.0
         profile = self.custom_acquisition_profiles.get(self.count_time_material.currentText())
-        banks = profile.available_banks if profile is not None else (1,2)
+        result_target = getattr(self, "_prediction_result_target", None)
+        banks = (1,) if result_target == "path1" else (2,) if result_target == "path2" else profile.available_banks if profile is not None else (1,2)
         rows = (tuple(table.item(row, column).text() if table.item(row, column) is not None else ""
                       for column in PREDICTION_UAMP_COLUMNS) for row in range(table.rowCount()))
         result = estimate_prediction_time(rows, divisor, banks)
@@ -8008,6 +8147,7 @@ class MainWindow(QMainWindow):
                 "count_time_material": self.count_time_material.currentText(),
                 "target_uncertainty": self.target_uncertainty.value(),
                 "path_optimisation": self.path_optimisation_checkbox.isChecked(),
+                "path_optimisation_target": self.path_optimisation_target_combo.currentData(),
                 "path_sampling_step_deg": self.path_sampling_step(),
                 "time_estimate_divisor": self.time_estimate_divisor.value(),
             },
@@ -8034,7 +8174,10 @@ class MainWindow(QMainWindow):
             "fit_transform": self.build_fit_state_payload(),
             "measurements": table_to_serializable_rows(self.measurement_table, TABLE_HEADERS),
             "predictions": table_to_serializable_rows(self.prediction_table, PREDICTION_TABLE_HEADERS),
+            "prediction_result_target": getattr(self, "_prediction_result_target", None),
             "view": {
+                "model_colour": self.model_colour,
+                "model_transparency_percent": self.model_transparency_spin.value(),
                 "camera_preset": self.camera_preset,
                 "parallel_projection_enabled": bool(self.parallel_projection_enabled),
                 "ui_font_size_pt": (
@@ -8132,7 +8275,12 @@ class MainWindow(QMainWindow):
         fit_payload = payload.get("fit_transform")
         view = payload.get("view", {})
 
+        saved_colour = QColor(str(view.get("model_colour", "#89b4fa")))
+        self.model_colour = saved_colour.name() if saved_colour.isValid() else "#89b4fa"
+        self.refresh_model_colour_button()
+
         spin_box_values = (
+            (self.model_transparency_spin, view.get("model_transparency_percent", 70.0)),
             (self.time_estimate_divisor, setup.get("time_estimate_divisor", 80.0)),
             (self.pivot_x, setup.get("pivot_x")),
             (self.pivot_y, setup.get("pivot_y")),
@@ -8155,7 +8303,7 @@ class MainWindow(QMainWindow):
             (self.stage_size_z, setup.get("stage_size_z")),
             (self.stage_offset_x, setup.get("stage_offset_x")),
             (self.stage_offset_y, setup.get("stage_offset_y")),
-            (self.stage_offset_z, setup.get("stage_offset_z")),
+            (self.stage_offset_z, setup.get("stage_offset_z", -300.0)),
             (self.target_uncertainty, setup.get("target_uncertainty")),
             (self.pose_x, stage_pose.get("x")),
             (self.pose_y, stage_pose.get("y")),
@@ -8210,10 +8358,15 @@ class MainWindow(QMainWindow):
         self.refresh_count_time_material_items()
 
         combo_states = [
+            (self.path_optimisation_target_combo, self.path_optimisation_target_combo.blockSignals(True)),
             (self.collimator, self.collimator.blockSignals(True)),
             (self.count_time_material, self.count_time_material.blockSignals(True)),
         ]
         try:
+            target_index = self.path_optimisation_target_combo.findData(setup.get("path_optimisation_target", "both"))
+            if target_index < 0:
+                raise ValueError("Unsupported path optimisation target in project.")
+            self.path_optimisation_target_combo.setCurrentIndex(target_index)
             collimator_text = setup.get("collimator")
             if collimator_text is not None and self.collimator.findText(str(collimator_text)) >= 0:
                 self.collimator.setCurrentText(str(collimator_text))
@@ -8259,6 +8412,8 @@ class MainWindow(QMainWindow):
             for checkbox, previous_state in checkbox_signal_states:
                 checkbox.blockSignals(previous_state)
 
+        self.path_optimisation_target_combo.setEnabled(self.path_optimisation_checkbox.isChecked())
+
         populate_table_from_serialized_rows(
             self.measurement_table,
             TABLE_HEADERS,
@@ -8270,6 +8425,10 @@ class MainWindow(QMainWindow):
             migrate_project_prediction_rows(payload.get("predictions", []), payload.get("stage_pose", {}).get("omega", 0.0)),
             read_only_columns=PREDICTION_READ_ONLY_COLUMNS,
         )
+        result_target = payload.get("prediction_result_target", "both")
+        if result_target not in (None, "both", "path1", "path2"):
+            raise ValueError("Unsupported generated prediction target in project.")
+        self.restore_prediction_result_target(result_target)
         if sampling_migrated:
             self.clear_prediction_generated_values()
 
@@ -8283,6 +8442,7 @@ class MainWindow(QMainWindow):
 
         self.measurement_source_text = f"Measurements restored from project {path.name}"
         self.set_project_path_label(path)
+        self.apply_model_appearance()
         ui_font_size_pt = float(view.get("ui_font_size_pt", DEFAULT_UI_FONT_POINT_SIZE))
         app = QApplication.instance()
         if app is not None:
@@ -8437,8 +8597,9 @@ class MainWindow(QMainWindow):
             self.show_error("Failed to save CSV", str(exc))
 
     def load_prediction_csv(self, path: Path) -> None:
-        table_rows = load_prediction_csv_rows(path, format_decimal)
+        table_rows, result_target = load_prediction_csv_rows(path, format_decimal, include_target=True)
         self.populate_table_rows(self.prediction_table, table_rows, self.prediction_table.read_only_columns)
+        self.restore_prediction_result_target(result_target)
         self.statusBar().showMessage(f"Loaded prediction points from {path.name}", 5000)
         self.update_scene(reset_camera=False)
 
@@ -8468,7 +8629,7 @@ class MainWindow(QMainWindow):
         try:
             with Path(path_str).open("w", newline="", encoding="utf-8") as handle:
                 writer = csv.writer(handle)
-                writer.writerow(PREDICTION_CSV_HEADERS)
+                writer.writerow([*PREDICTION_CSV_HEADERS, "optimisation_target"])
                 for row in range(self.prediction_table.rowCount()):
                     values = []
                     for column in range(self.prediction_table.columnCount()):
@@ -8479,7 +8640,7 @@ class MainWindow(QMainWindow):
                         values.append(text)
                     if not any(values):
                         continue
-                    writer.writerow(values)
+                    writer.writerow([*values, getattr(self, "_prediction_result_target", None) or "both"])
             self.statusBar().showMessage(f"Saved prediction points to {path_str}", 5000)
         except Exception as exc:
             self.show_error("Failed to save prediction CSV", str(exc))
@@ -8500,10 +8661,9 @@ class MainWindow(QMainWindow):
             return
         if self.point_picker_panel is not None:
             self.point_picker_panel.set_mesh(self.pick_point_mesh, self.pick_point_mesh_path)
-        for index in range(self.main_tabs.count()):
-            if self.main_tabs.tabText(index) == "Pick Point":
-                self.main_tabs.setCurrentIndex(index)
-                break
+        index = self.main_tabs.indexOf(self.point_picker_tab)
+        if index >= 0:
+            self.main_tabs.setCurrentIndex(index)
 
     def load_pick_point_mesh_dialog(self) -> None:
         path_str, _ = QFileDialog.getOpenFileName(
@@ -8633,6 +8793,8 @@ class MainWindow(QMainWindow):
         table = getattr(self, "prediction_table", None)
         if table is None:
             return
+        if rows is None:
+            self._prediction_result_target = None
         target_rows = range(table.rowCount()) if rows is None else rows
         was_blocked = table.blockSignals(True)
         try:
@@ -8717,10 +8879,20 @@ class MainWindow(QMainWindow):
             count_time_material = self.count_time_material.currentText()
             custom_profile = self.custom_acquisition_profiles.get(count_time_material)
             target_uncertainty = self.target_uncertainty.value()
-            active_banks = custom_profile.available_banks if custom_profile is not None else (1, 2)
-            if optimise and not active_banks:
-                raise ValueError("Assign and fit the material's calibration banks before path optimisation.")
+            available_banks = custom_profile.available_banks if custom_profile is not None else (1, 2)
+            target = self.path_optimisation_target_combo.currentData()
+            active_banks = optimisation_banks(target, available_banks) if optimise else available_banks
+            context = path_geometry_key(
+                self.model_mesh, rotation, translation, self.current_pivot_world(),
+                [self.slit_x.value(), self.slit_y.value(), self.slit_z.value()],
+                (self.current_diffraction_bank_1_geometry(), self.current_diffraction_bank_2_geometry()),
+                self.diffraction_angle_axes(),
+            )
+            cache = getattr(self, "_prediction_path_cache", None)
+            if cache is None or cache.context != context:
+                cache = self._prediction_path_cache = PredictionPathCache(context)
             calculated_rows = []
+            reused_paths = calculated_paths = 0
 
             for row in range(self.prediction_table.rowCount()):
                 self._prediction_progress.setValue(row)
@@ -8741,10 +8913,16 @@ class MainWindow(QMainWindow):
                 stage_readout = -((rotation @ model_point) + translation)
                 candidates = []
                 for candidate_omega in angles:
-                    bank_1_state, bank_2_state = yield from self._iter_diffraction_bank_states_for_pose(
-                        stage_readout, candidate_omega,
-                    )
-                    path_values = (float(bank_1_state["average_length"]), float(bank_2_state["average_length"]))
+                    path_values = cache.get(stage_readout, candidate_omega)
+                    if path_values is None:
+                        bank_1_state, bank_2_state = yield from self._iter_diffraction_bank_states_for_pose(
+                            stage_readout, candidate_omega,
+                        )
+                        path_values = (float(bank_1_state["average_length"]), float(bank_2_state["average_length"]))
+                        cache.put(stage_readout, candidate_omega, path_values)
+                        calculated_paths += 1
+                    else:
+                        reused_paths += 1
                     if custom_profile is None:
                         uamp_values = tuple(enginx_rietveld_count_time_minutes(path, gauge_volume_mm3, count_time_material)
                                             for path in path_values)
@@ -8759,9 +8937,15 @@ class MainWindow(QMainWindow):
                 except ValueError as exc:
                     raise ValueError(f"Prediction row {row + 1}: {exc}") from exc
                 previous_omega = selected.omega
+                selected_exposures = list(selected.exposures)
+                selected_errors = list(selected.errors)
+                if optimise and target in ("path1", "path2"):
+                    excluded = 1 if target == "path1" else 0
+                    selected_exposures[excluded] = None
+                    selected_errors[excluded] = f"Excluded: {self.path_optimisation_target_combo.currentText()} optimisation selected."
                 calculated_rows.append((stage_readout, selected.omega, selected.paths,
-                                        tuple(None if value is None else ceil_exposure_uamp(value) for value in selected.exposures),
-                                        selected.errors))
+                                        tuple(None if value is None else ceil_exposure_uamp(value) for value in selected_exposures),
+                                        tuple(selected_errors)))
 
             was_blocked = self.prediction_table.blockSignals(True)
             try:
@@ -8777,7 +8961,7 @@ class MainWindow(QMainWindow):
                         item.setText(format_decimal(float(value)))
                     omega_item = QTableWidgetItem(format_decimal(selected_omega))
                     omega_item.setFlags(omega_item.flags() & ~Qt.ItemIsEditable)
-                    omega_item.setToolTip("Selected as a complete pose. Within 1 unrounded UAmp including the 5% margin, retain the previous row's Omega; the first row starts at the current Omega." if optimise else "Current Omega used for this prediction.")
+                    omega_item.setToolTip(f"{self.path_optimisation_target_combo.currentText()}: selected as a complete pose. Within 1 unrounded UAmp including the 5% margin, retain the previous row's Omega; the first row starts at the current Omega." if optimise else "Current Omega used for this prediction.")
                     self.prediction_table.setItem(row, PREDICTION_OMEGA_COLUMN, omega_item)
                     for column, value in enumerate(path_values, start=PREDICTION_PATH_COLUMNS[0]):
                         item = self.prediction_table.item(row, column)
@@ -8797,6 +8981,7 @@ class MainWindow(QMainWindow):
             finally:
                 self.prediction_table.blockSignals(was_blocked)
 
+            self._prediction_result_target = target if optimise else "both"
             placement_description = (
                 "the imported model orientation"
                 if placement_source == "as-is"
@@ -8809,17 +8994,18 @@ class MainWindow(QMainWindow):
                     f"{count_time_material} for {target_uncertainty:g} {custom_profile.uncertainty_metric}"
                 )
             unavailable_note = " Some bank exposures are unavailable; see UAmp cell tooltips." if any(any(errors) for *_values, errors in calculated_rows) else ""
-            optimisation_note = f" Path optimisation compared {angles[0]:g} / {angles[1]:g} degrees with a 1 UAmp switching tolerance." if optimise else ""
+            reuse_note = f" Reused {reused_paths} point/Omega paths; calculated {calculated_paths} new paths."
+            optimisation_note = f" Path optimisation ({self.path_optimisation_target_combo.currentText()}) compared {angles[0]:g} / {angles[1]:g} degrees with a 1 UAmp switching tolerance." if optimise else ""
             self.statusBar().showMessage(
                 f"Generated stage readouts, diffraction paths, and UAmp using {placement_description} and "
-                f"{exposure_description} (Omega {omega_deg:g}°).{unavailable_note}{optimisation_note}",
+                f"{exposure_description} (Omega {omega_deg:g}°).{unavailable_note}{optimisation_note}{reuse_note}",
                 7000,
             )
         except Exception as exc:
             self.clear_prediction_generated_values()
             self.show_error("Generate prediction outputs failed", str(exc))
 
-    def prompt_scan_file_options(self, default_title: str = "scan_file") -> Optional[Tuple[str, str]]:
+    def prompt_scan_file_options(self, default_title: str = "scan_file", *, fixed_bank: Optional[int] = None) -> Optional[Tuple[str, str]]:
         dialog = QDialog(self)
         dialog.setWindowTitle("Scan file options")
         dialog.setModal(True)
@@ -8828,7 +9014,12 @@ class MainWindow(QMainWindow):
         form = QFormLayout()
         title_edit = QLineEdit(default_title, dialog)
         bank_combo = NoWheelComboBox(dialog)
-        bank_combo.addItems(["Both banks", "Bank 1", "Bank 2"])
+        if fixed_bank is None:
+            bank_combo.addItems(["Both banks", "Bank 1", "Bank 2"])
+        else:
+            bank_combo.addItem(f"Bank {fixed_bank}")
+            bank_combo.setEnabled(False)
+            bank_combo.setToolTip("Fixed by the generated single-path optimisation target.")
         form.addRow("Title", title_edit)
         form.addRow("Banks", bank_combo)
         layout.addLayout(form)
@@ -8849,10 +9040,14 @@ class MainWindow(QMainWindow):
             return
 
         scan_rows: List[Tuple[float, float, float, float, float]] = []
-        scan_options = self.prompt_scan_file_options()
+        result_target = getattr(self, "_prediction_result_target", None)
+        fixed_bank = 1 if result_target == "path1" else 2 if result_target == "path2" else None
+        scan_options = self.prompt_scan_file_options(fixed_bank=fixed_bank) if fixed_bank is not None else self.prompt_scan_file_options()
         if scan_options is None:
             return
         title, bank_selection = scan_options
+        if fixed_bank is not None:
+            bank_selection = f"Bank {fixed_bank}"
         try:
             for row in range(self.prediction_table.rowCount()):
                 stage_values = []
@@ -9641,10 +9836,12 @@ class MainWindow(QMainWindow):
         if not self.enable_3d or self.plotter is None:
             return
 
-        focus = self.scene_focus_point()
+        preset = self.camera_preset
+        model = self.build_current_model_world_mesh() if preset != "theodolite" else None
+        sample_bounds = model.bounds if model is not None and model.n_points else None
+        focus = np.array(model.center, dtype=float) if sample_bounds is not None else self.scene_focus_point()
         pivot = np.array(self.current_pivot_world(), dtype=float)
         distance = self.scene_scale() * 0.8
-        preset = self.camera_preset
 
         def offset(direction: np.ndarray) -> np.ndarray:
             return normalized(np.asarray(direction, dtype=float)) * distance
@@ -9689,8 +9886,19 @@ class MainWindow(QMainWindow):
             view_up = (0.0, 0.0, 1.0)
             focal_point = focus
 
+        parallel_scale = None
+        if sample_bounds is not None and reset_camera:
+            camera = self.plotter.camera
+            aspect = self.plotter.renderer.GetTiledAspectRatio()
+            angle = camera.GetViewAngle()
+            if camera.GetUseHorizontalViewAngle():
+                angle = np.degrees(2.0 * np.arctan(np.tan(np.radians(angle) / 2.0) / max(aspect, 1e-6)))
+            position, focal_point, parallel_scale = fit_sample_camera(
+                sample_bounds, position - focal_point, view_up, aspect, angle,
+            )
         self.plotter.camera_position = [tuple(position), tuple(focal_point), view_up]
-        self.apply_projection_mode()
+        if parallel_scale is not None:
+            self.plotter.camera.SetParallelScale(parallel_scale)
         self.plotter.reset_camera_clipping_range()
         self.apply_projection_mode()
 
@@ -10541,15 +10749,8 @@ class MainWindow(QMainWindow):
         model_world = self.build_current_model_world_mesh()
         if model_world is not None:
             rotation_model_to_stage, translation_model_to_stage, placement_source = self.current_model_to_stage_transform()
-            if placement_source == "as-is":
-                color = "#89b4fa"
-                opacity = 0.22
-            elif placement_source == "manual":
-                color = "#f2b36f"
-                opacity = 0.82
-            else:
-                color = "#8fd14f"
-                opacity = 0.78
+            color = self.model_colour
+            opacity = 1.0 - self.model_transparency_spin.value() / 100.0
             self.set_or_add_mesh(
                 "model_world_mesh",
                 model_world,
@@ -10630,31 +10831,7 @@ class MainWindow(QMainWindow):
                 self.model_axes_actor = None
 
         slit_origin = np.array([self.slit_x.value(), self.slit_y.value(), self.slit_z.value()], dtype=float)
-        beam_direction = np.array([1.0, 0.0, 0.0], dtype=float)
-        beam_trace_distance = max(
-            self.beam_length.value(),
-            700.0 - slit_origin[0] + 50.0,
-            self.scene_scale() * 2.5,
-        )
-        beam_inside_segments: List[Tuple[np.ndarray, np.ndarray]] = []
-        if show_path_lengths and self.model_world_mesh is not None and self.model_world_mesh.n_points > 0:
-            signed_distance_evaluator = self._scene_distance_evaluator(self.model_world_mesh)
-            _beam_path_length, beam_inside_segments = compute_segment_path_length(
-                self.model_world_mesh,
-                slit_origin,
-                slit_origin + beam_direction * beam_trace_distance,
-                signed_distance_evaluator=signed_distance_evaluator,
-            )
-        if show_path_lengths:
-            self.set_or_add_mesh(
-                "beam_inside_mesh",
-                make_multi_line_polydata(beam_inside_segments),
-                "beam_inside",
-                color="#dc2626",
-                line_width=6,
-                render_lines_as_tubes=True,
-            )
-        elif self.beam_inside_mesh is not None:
+        if self.beam_inside_mesh is not None:
             self.plotter.remove_actor("beam_inside", render=False)
             self.beam_inside_mesh = None
 
@@ -10694,8 +10871,8 @@ class MainWindow(QMainWindow):
                     "diffraction_path_bank_1",
                     "diffraction_path_bank_1_label",
                     "Bank 1 path",
-                    "#dc2626",
-                    "#8f1d1d",
+                    "#d62728",
+                    "#a51d1e",
                 ),
                 (
                     "diffraction_bank_2_path_mesh",
@@ -10703,8 +10880,8 @@ class MainWindow(QMainWindow):
                     "diffraction_path_bank_2",
                     "diffraction_path_bank_2_label",
                     "Bank 2 path",
-                    "#dc2626",
-                    "#8f1d1d",
+                    "#8b1fa9",
+                    "#701887",
                 ),
             ),
             live_diffraction_bank_states,

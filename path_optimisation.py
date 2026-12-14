@@ -55,3 +55,20 @@ def choose_prediction_pose(current: PredictionPose, alternative: PredictionPose,
     if abs(scores[0] - scores[1]) <= tolerance + 1e-9:
         return alternative if same_omega(previous_omega, alternative.omega) else current
     return current if scores[0] < scores[1] else alternative
+
+
+OPTIMISATION_TARGETS = (("Both paths", "both"), ("Path 1 only", "path1"), ("Path 2 only", "path2"))
+
+
+def optimisation_banks(target, available_banks=(1, 2)):
+    """Resolve the decision objective without changing the other bank's results."""
+    if target == "both":
+        if not available_banks:
+            raise ValueError("Assign and fit the material's calibration banks before path optimisation.")
+        return tuple(available_banks)
+    if target not in ("path1", "path2"):
+        raise ValueError("Choose Both paths, Path 1 only, or Path 2 only.")
+    bank = 1 if target == "path1" else 2
+    if bank not in available_banks:
+        raise ValueError(f"Path {bank} optimisation requires a Bank {bank} material calibration.")
+    return (bank,)
