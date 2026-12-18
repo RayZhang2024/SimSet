@@ -39,6 +39,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QProgressBar,
     QScrollArea,
+    QStyle,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -59,6 +60,7 @@ from .batch_fitting import (
     position_to_d_spacing,
     width_to_d_spacing,
 )
+from .batch_selection_dialog import BatchSpectraDialog
 from .fitting import fit_peak_profile
 from .gsas_exp import parse_gsas_exp
 from .importers import load_focused_spectrum
@@ -653,9 +655,11 @@ class DiffractionTab(QWidget):
         self._batch_cancel_event: Optional[threading.Event] = None
         self._batch_range: Optional[tuple[float, float]] = None
         self._batch_completed_count = 0
+        self._batch_selected_indices: Optional[set[int]] = None  # None means all loaded spectra.
         self._span_selector = None
         self._range_axis = AXIS_TOF
         self._build_ui()
+        self._refresh_batch_selection_display()
         self._load_default_phase()
         self._load_default_calibration_phase()
 
@@ -715,6 +719,12 @@ class DiffractionTab(QWidget):
         self.fit_button.clicked.connect(self.fit_selected_range)
         self.batch_fit_button = QPushButton("Fit batch")
         self.batch_fit_button.clicked.connect(self.fit_batch)
+        self.batch_selection_button = QPushButton()
+        self.batch_selection_button.setIcon(self.style().standardIcon(QStyle.SP_FileDialogDetailedView))
+        self.batch_selection_button.setAccessibleName("Select batch spectra")
+        self.batch_selection_button.setToolTip("Select batch spectra")
+        self.batch_selection_button.setFixedWidth(40)
+        self.batch_selection_button.clicked.connect(self.open_batch_spectra_dialog)
         self.cancel_batch_button = QPushButton("Cancel batch")
         self.cancel_batch_button.clicked.connect(self.cancel_batch_fit)
         self.cancel_batch_button.setEnabled(False)
@@ -754,8 +764,14 @@ class DiffractionTab(QWidget):
         controls_layout.addWidget(QLabel("Range max"), 7, 0)
         controls_layout.addWidget(self.range_max_edit, 7, 1)
         controls_layout.addWidget(self.fit_button, 8, 0, 1, 2)
-        controls_layout.addWidget(self.batch_fit_button, 9, 0)
-        controls_layout.addWidget(self.cancel_batch_button, 9, 1)
+        batch_controls = QWidget()
+        batch_controls_layout = QHBoxLayout(batch_controls)
+        batch_controls_layout.setContentsMargins(0, 0, 0, 0)
+        batch_controls_layout.setSpacing(6)
+        batch_controls_layout.addWidget(self.batch_fit_button, 1)
+        batch_controls_layout.addWidget(self.batch_selection_button)
+        batch_controls_layout.addWidget(self.cancel_batch_button)
+        controls_layout.addWidget(batch_controls, 9, 0, 1, 2)
         controls_layout.addWidget(self.batch_progress, 10, 0, 1, 2)
         controls_layout.addWidget(self.export_button, 11, 0, 1, 2)
         controls_layout.addWidget(self.delete_selected_button, 12, 0)
@@ -1053,10 +1069,13 @@ class DiffractionTab(QWidget):
 
     def add_processed_spectrum(self, spectrum: FocusedSpectrum, *, update: bool = True) -> None:
         self.spectra.append(spectrum)
+        if self._batch_selected_indices is not None:
+            self._batch_selected_indices.add(len(self.spectra) - 1)
         self.corrected_spectra.append(None)
         self.normalization_results.append(None)
         self._add_spectrum_item(spectrum)
         self.spectrum_combo.setCurrentIndex(len(self.spectra) - 1)
+        self._refresh_batch_selection_display()
         if update:
             self.update_plot()
 
@@ -1161,11 +1180,14 @@ class DiffractionTab(QWidget):
                 continue
             index = len(self.spectra)
             self.spectra.append(spectrum)
+            if self._batch_selected_indices is not None:
+                self._batch_selected_indices.add(index)
             self.corrected_spectra.append(None)
             self.normalization_results.append(None)
             self._add_spectrum_item(spectrum)
             last_loaded_name = spectrum.source_path.name
             loaded_count += 1
+            self._refresh_batch_selection_display()
             if self._can_auto_normalise_imports():
                 try:
                     self._apply_normalisation_to_index(index)
@@ -1254,6 +1276,15 @@ class DiffractionTab(QWidget):
             remaining_labels.append(self.spectrum_combo.itemText(index) or self._spectrum_label(spectrum))
 
         self.spectra = remaining_spectra
+        selected_indices = getattr(self, "_batch_selected_indices", None)
+        if selected_indices is not None:
+            kept = [index for index in range(len(remaining_spectra) + len(remove_set)) if index not in remove_set]
+            self._batch_selected_indices = {
+                new_index for new_index, old_index in enumerate(kept)
+                if old_index in selected_indices
+            }
+        if hasattr(self, "batch_selection_button"):
+            self._refresh_batch_selection_display()
         self.corrected_spectra = remaining_corrected
         self.normalization_results = remaining_normalization
         combo_state = self.spectrum_combo.blockSignals(True)
@@ -2175,13 +2206,37 @@ class DiffractionTab(QWidget):
             selected_range=selected_range,
         )
 
-    def _selected_fit_range(self) -> tuple[float, float]:
-        spectrum = self.current_spectrum()
+    def _selected_fit_range(self, spectrum_index: Optional[int] = None) -> tuple[float, float]:
+        spectrum = self.current_spectrum() if spectrum_index is None else self._spectrum_for_fit(
+            spectrum_index, self._data_mode_for_index(spectrum_index)
+        )
         if spectrum is None:
             raise ValueError("Load a spectrum before fitting.")
         x_values, _label = self._axis_data(spectrum)
         _mask, selected_range = self._fit_range_mask(x_values, spectrum)
         return selected_range
+
+    def _selected_batch_indices(self) -> list[int]:
+        if self._batch_selected_indices is None:
+            return list(range(len(self.spectra)))
+        return sorted(index for index in self._batch_selected_indices if 0 <= index < len(self.spectra))
+
+    def _refresh_batch_selection_display(self) -> None:
+        count = len(self._selected_batch_indices())
+        total = len(self.spectra)
+        self.batch_selection_button.setToolTip(f"Select batch spectra ({count} of {total} selected)")
+
+    def open_batch_spectra_dialog(self) -> None:
+        if self._batch_thread is not None:
+            self._set_status("Wait for the active batch fit to finish or cancel it.")
+            return
+        if not self.spectra:
+            self._set_status("Load spectra before selecting a batch.")
+            return
+        dialog = BatchSpectraDialog(self.spectra, set(self._selected_batch_indices()), self)
+        if dialog.exec_() == QDialog.Accepted:
+            self._batch_selected_indices = dialog.selected_indices()
+            self._refresh_batch_selection_display()
 
     def fit_selected_range(self) -> None:
         if self._batch_thread is not None:
@@ -2217,14 +2272,17 @@ class DiffractionTab(QWidget):
         if not self.spectra:
             self._set_status("Load spectra before batch fitting.")
             return
+        indices = self._selected_batch_indices()
+        if not indices:
+            self._set_status("Select at least one spectrum in batch settings.")
+            return
         try:
             self._sync_fitting_settings_from_controls()
-            selected_range = self._selected_fit_range()
+            selected_range = self._selected_fit_range(indices[0])
         except Exception as exc:
             self._set_status(f"Batch fit cannot start: {exc}")
             return
 
-        indices = range(len(self.spectra))
         requests: list[SpectrumFitRequest] = []
         for index in indices:
             try:
@@ -2266,6 +2324,7 @@ class DiffractionTab(QWidget):
         self._batch_completed_count = 0
         self.fit_button.setEnabled(False)
         self.batch_fit_button.setEnabled(False)
+        self.batch_selection_button.setEnabled(False)
         self.clear_results_button.setEnabled(False)
         self.delete_selected_button.setEnabled(False)
         self.cancel_batch_button.setEnabled(True)
@@ -2308,6 +2367,7 @@ class DiffractionTab(QWidget):
 
     def _batch_thread_finished(self) -> None:
         self._batch_thread = None
+        self.batch_selection_button.setEnabled(True)
         self._batch_worker = None
         self._batch_cancel_event = None
         self._batch_range = None
