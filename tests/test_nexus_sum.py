@@ -79,6 +79,44 @@ class NexusSumTests(unittest.TestCase):
         with h5py.File(self.output, "r") as handle:
             self.assertEqual(handle["raw_data_1/detector_1/counts"][1, 0, 0], 4 * np.iinfo(np.uint32).max)
 
+    def test_sparse_compressed_inputs_keep_output_compact_and_exact(self):
+        # Full ENGIN-X row count with many sparse TOF bins. Deliberately cross
+        # both chunk boundaries and the final partial row/bin chunks.
+        bins = 4099
+        expected = None
+        for number, path in enumerate(self.paths[:2]):
+            with h5py.File(path, "r+") as handle:
+                detector = handle["raw_data_1/detector_1"]
+                rows = detector["counts"].shape[1]
+                values = np.zeros((1, rows, bins), dtype=np.uint32)
+                rng = np.random.default_rng(530 + number)
+                positions = rng.choice(values.size, size=values.size // 500, replace=False)
+                values.reshape(-1)[positions] = rng.integers(1, 20, size=positions.size)
+                values[0, -1, -1] = 11 + number
+                expected = values.astype(np.uint64) if expected is None else expected + values
+                del detector["counts"]
+                detector.create_dataset("counts", data=values, compression="gzip", compression_opts=4, shuffle=True)
+                del detector["time_of_flight"]
+                detector.create_dataset("time_of_flight", data=np.linspace(5000., 45000., bins + 1)).attrs["units"] = "microsecond"
+        sum_nexus_runs(self.paths[:2], self.output)
+        with h5py.File(self.output, "r") as handle:
+            counts = handle["raw_data_1/detector_1/counts"]
+            self.assertEqual(counts.compression, "gzip")
+            self.assertEqual(counts.compression_opts, 4)
+            self.assertTrue(counts.shuffle)
+            self.assertEqual(counts.dtype, np.dtype("uint64"))
+            self.assertLessEqual(np.prod(counts.chunks) * counts.dtype.itemsize, 256 * 1024)
+            np.testing.assert_array_equal(counts[:], expected)
+            self.assertLess(counts.id.get_storage_size(), expected.nbytes // 20)
+        source_bytes = sum(p.stat().st_size for p in self.paths[:2])
+        output_bytes = self.output.stat().st_size
+        # A generous bound avoids tying the test to a particular zlib version,
+        # but fails decisively for the old uncompressed uint64 writer.
+        self.assertLess(output_bytes, 4 * source_bytes)
+        self.assertLess(output_bytes, expected.nbytes // 20)
+        self.assertEqual(read_enginx_histogram_nexus(self.output).proton_charge_uah, 30.)
+        print(f"Sparse compression regression: inputs={source_bytes} bytes, output={output_bytes} bytes, uncompressed uint64={expected.nbytes} bytes")
+
     def test_combined_analysis_intensity_and_shared_reference_error(self):
         run = read_enginx_histogram_nexus(self.paths[0])
         records = []

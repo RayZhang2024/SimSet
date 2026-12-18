@@ -27,6 +27,20 @@ row order, geometry, units and period dimensions. Reordered spectra are explicit
 rejected in this version. Counts must be nonnegative integers and are accumulated
 in uint64 storage with an overflow check. Block processing limits working memory.
 
+Counts are saved using lossless HDF5 gzip compression (level 4) with byte shuffle.
+Chunks cover one period, up to 16 detector rows and up to 2,048 TOF bins (at most
+256 KiB before compression). Each output chunk is accumulated across the inputs
+and written once to avoid repeated compressed-chunk rewrites and file fragmentation.
+The uint64 count storage preserves overflow safety, while shuffle allows its
+mostly zero upper bytes to compress efficiently for ordinary neutron counts.
+
+File size depends on the count distribution and input compression. A sparse
+combined histogram should remain compact, although combining runs can fill more
+bins and require more bits per count. Dense or irregular data can compress less
+well and the output may exceed individual sources. Its size is not expected to
+equal either one input or the sum of the input file sizes. Compression changes
+storage only and preserves every count exactly.
+
 The output contains both diffraction banks and can be opened through **File >
 Load Spectrum** with a compatible calibration JSON active. SimSet's existing
 analysis uses the first period, just as for ordinary inputs. All summed periods

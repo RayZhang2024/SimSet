@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -146,24 +147,35 @@ def sum_nexus_runs(paths: Sequence[Path], destination: Path,
                     base.copy(field, root[field.rsplit("/", 1)[0]], name=field.rsplit("/", 1)[1])
                 if "source_detector_distance" in base["instrument/detector_1"]:
                     base.copy("instrument/detector_1/source_detector_distance", root["instrument/detector_1"])
-                counts = root["detector_1"].create_dataset("counts", shape=first.shape, dtype="u8", chunks=(1, min(16, first.shape[1]), first.shape[2]))
+                chunk_rows = min(16, first.shape[1])
+                chunk_bins = min(2048, first.shape[2])
+                counts = root["detector_1"].create_dataset(
+                    "counts", shape=first.shape, dtype="u8",
+                    chunks=(1, chunk_rows, chunk_bins), compression="gzip",
+                    compression_opts=4, shuffle=True,
+                )
                 counts.attrs["units"] = "counts"
-                # Read small blocks; retain every row, including transmission spectra.
-                for source in sources:
-                    notify(f"Summing {source.path.name}")
-                    with h5py.File(source.path, "r") as handle:
-                        raw = handle["raw_data_1/detector_1/counts"]
-                        for period in range(first.shape[0]):
-                            for row in range(0, first.shape[1], 16):
-                                index = (period, slice(row, row + 16), slice(None))
-                                values = raw[index]
-                                if values.dtype.kind not in "iu" or np.any(values < 0):
-                                    raise ValueError("Raw counts must be nonnegative integers.")
-                                values = values.astype(np.uint64)
-                                previous = counts[index]
-                                if np.any(values > np.iinfo(np.uint64).max - previous):
-                                    raise ValueError("Combined counts exceed uint64 capacity.")
-                                counts[index] = previous + values
+                # Finish each output chunk before writing it once. Rewriting
+                # compressed chunks after every source can fragment the file.
+                # Keep input caches bounded as the number of sources increases.
+                with ExitStack() as inputs:
+                    histograms = [inputs.enter_context(h5py.File(source.path, "r", rdcc_nbytes=256 * 1024))[
+                        "raw_data_1/detector_1/counts"] for source in sources]
+                    for period in range(first.shape[0]):
+                        for row in range(0, first.shape[1], chunk_rows):
+                            notify(f"Summing period {period + 1}/{first.shape[0]}, detector rows {row + 1}–{min(row + chunk_rows, first.shape[1])}")
+                            for bin_start in range(0, first.shape[2], chunk_bins):
+                                index = (period, slice(row, row + chunk_rows), slice(bin_start, bin_start + chunk_bins))
+                                total = np.zeros((min(chunk_rows, first.shape[1] - row), min(chunk_bins, first.shape[2] - bin_start)), dtype=np.uint64)
+                                for raw in histograms:
+                                    values = raw[index]
+                                    if values.dtype.kind not in "iu" or np.any(values < 0):
+                                        raise ValueError("Raw counts must be nonnegative integers.")
+                                    values = values.astype(np.uint64)
+                                    if np.any(values > np.iinfo(np.uint64).max - total):
+                                        raise ValueError("Combined counts exceed uint64 capacity.")
+                                    total += values
+                                counts[index] = total
                 root["periods"].create_dataset("proton_charge", data=charges).attrs["units"] = "uAh"
                 root.create_dataset("proton_charge", data=[float(charges.sum())]).attrs["units"] = "uAh"
                 text_type = h5py.string_dtype("utf-8")
