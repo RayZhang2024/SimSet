@@ -100,6 +100,13 @@ class FocusedSpectrum:
     def axis_values(self, axis: str) -> np.ndarray:
         if axis == self.native_axis:
             return self.x_centres
+        if axis == AXIS_D_SPACING and self.native_axis == AXIS_TOF and self.metadata.get("spectrum_export"):
+            saved = self.metadata.get("exported_d_spacing")
+            if saved is not None:
+                values = np.asarray(saved, dtype=float)
+                if values.shape != self.y.shape:
+                    raise ValueError("Exported d-spacing array does not match the spectrum.")
+                return values
         if self.calibration is None:
             raise ValueError("Axis conversion requires embedded calibration metadata.")
         if axis == AXIS_D_SPACING and self.native_axis == AXIS_TOF:

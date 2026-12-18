@@ -61,6 +61,7 @@ from .batch_fitting import (
     width_to_d_spacing,
 )
 from .batch_selection_dialog import BatchSpectraDialog
+from .export_dialog import ExportNexusDialog
 from .fitting import fit_peak_profile
 from .gsas_exp import parse_gsas_exp
 from .importers import load_focused_spectrum
@@ -862,6 +863,7 @@ class DiffractionTab(QWidget):
         self._add_menu_action(file_menu, "Load Phase", self.load_phase_dialog)
         file_menu.addSeparator()
         self._add_menu_action(file_menu, "Export Results", self.export_results_dialog)
+        self._add_menu_action(file_menu, "Export NeXus Data…", self.export_nexus_dialog)
         self._add_menu_action(file_menu, "Export Selected Fit Curve", self.export_selected_curve_dialog)
 
         calibration_menu = menu_bar.addMenu("Calibration")
@@ -2769,6 +2771,9 @@ class DiffractionTab(QWidget):
             else:
                 lines.append(part)
         return "\n".join(lines)
+
+    def export_nexus_dialog(self) -> None:
+        ExportNexusDialog(self).exec_()
 
     def export_results_dialog(self) -> None:
         path_str, _ = QFileDialog.getSaveFileName(
