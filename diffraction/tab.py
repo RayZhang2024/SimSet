@@ -858,6 +858,7 @@ class DiffractionTab(QWidget):
 
         file_menu = menu_bar.addMenu("File")
         self._add_menu_action(file_menu, "Load Spectrum", self.load_spectrum_dialog)
+        self._add_menu_action(file_menu, "Sum NeXus Runs…", self.open_nexus_sum_dialog)
         self._add_menu_action(file_menu, "Remove Spectrum(s)", self.remove_spectra_dialog)
         self._add_menu_action(file_menu, "Load Phase", self.load_phase_dialog)
         file_menu.addSeparator()
@@ -898,6 +899,14 @@ class DiffractionTab(QWidget):
         action.triggered.connect(lambda _checked=False, target=slot: target())
         menu.addAction(action)
         return action
+
+    def open_nexus_sum_dialog(self) -> None:
+        from .nexus_sum_dialog import NexusSumDialog
+
+        dialog = NexusSumDialog(self)
+        dialog.exec_()
+        if dialog.saved_paths:
+            self._set_status(f"Saved {len(dialog.saved_paths)} combined NeXus file(s). Load them through File > Load Spectrum for analysis.")
 
     def _configure_view_limit_edits(self) -> None:
         self.view_min_edit.setPlaceholderText("default 10000 TOF")

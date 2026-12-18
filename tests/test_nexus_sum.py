@@ -1,0 +1,201 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import h5py
+import numpy as np
+from PyQt5.QtWidgets import QApplication
+
+from diffraction.focusing import focus_enginx_bank
+from diffraction.nexus import read_enginx_histogram_nexus
+from diffraction.nexus_sum import inspect_source, output_path, sum_nexus_runs, validate_groups
+from diffraction.nexus_sum_dialog import NexusSumDialog
+from diffraction.raw_workflow import analyze_sample_nexus
+from tests.test_raw_nexus import _bundle, _write_synthetic_nexus
+
+
+class NexusSumTests(unittest.TestCase):
+    def setUp(self):
+        scratch = Path(__file__).resolve().parents[1] / ".codex-temp"
+        scratch.mkdir(exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=scratch)
+        self.folder = Path(self.temp.name)
+        self.paths = [self.folder / f"ENGINX{i:06}.nxs" for i in (1, 2, 7)]
+        for index, path in enumerate(self.paths):
+            _write_synthetic_nexus(path)
+            with h5py.File(path, "r+") as handle:
+                root = handle["raw_data_1"]
+                root["detector_1/counts"][:] *= index + 1
+                root["periods/proton_charge"][:] = 10 * (index + 1)
+                root["run_number"][:] = (1, 2, 7)[index]
+        self.output = self.folder / "ENGINX800001.nxs"
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_arbitrary_and_overlapping_groups_sum_all_rows(self):
+        groups = [("ENGINX800001.nxs", [self.paths[0], self.paths[2]]),
+                  ("ENGINX800002.nxs", [self.paths[0], self.paths[1], self.paths[2]])]
+        outputs = validate_groups(self.folder, groups)
+        for (_, paths), destination in zip(groups, outputs):
+            sum_nexus_runs(paths, destination)
+            with h5py.File(destination, "r") as combined:
+                counts = combined["raw_data_1/detector_1/counts"][:]
+                expected = np.zeros_like(counts)
+                for path in paths:
+                    with h5py.File(path, "r") as source:
+                        expected += source["raw_data_1/detector_1/counts"][:].astype(np.uint64)
+                np.testing.assert_array_equal(counts, expected)
+                self.assertEqual(counts.dtype, np.dtype("uint64"))
+                metadata = json.loads(combined["raw_data_1/simset_summation"][()])
+                self.assertEqual(len(metadata["sources"]), len(paths))
+                self.assertIn("omitted", metadata["metadata_policy"])
+                self.assertNotIn("start_time", combined["raw_data_1"])
+            run = read_enginx_histogram_nexus(destination)
+            self.assertEqual(run.run_number, destination.stem)
+            self.assertEqual(run.proton_charge_uah, sum(inspect_source(p).charges[0] for p in paths))
+
+    def test_periods_and_large_counts(self):
+        for path in self.paths[:2]:
+            with h5py.File(path, "r+") as handle:
+                root = handle["raw_data_1"]
+                data = root["detector_1/counts"][:].astype(np.uint64)
+                data[:] = np.iinfo(np.uint32).max
+                del root["detector_1/counts"]
+                root["detector_1"].create_dataset("counts", data=np.concatenate([data, data * 2]))
+                del root["periods/proton_charge"]
+                root["periods"].create_dataset("proton_charge", data=[10., 20.]).attrs["units"] = "uAh"
+        sum_nexus_runs(self.paths[:2], self.output)
+        self.assertEqual(read_enginx_histogram_nexus(self.output, period_index=1).proton_charge_uah, 40.)
+        with h5py.File(self.output, "r") as handle:
+            self.assertEqual(handle["raw_data_1/detector_1/counts"][1, 0, 0], 4 * np.iinfo(np.uint32).max)
+
+    def test_combined_analysis_intensity_and_shared_reference_error(self):
+        run = read_enginx_histogram_nexus(self.paths[0])
+        records = []
+        for old in _bundle().banks:
+            focused, _ = focus_enginx_bank(run, old.bank_number)
+            size = focused.y.size
+            records.append(replace(old,
+                focusing=focused.metadata,
+                usable_tof_range_us=(5000., 45000.),
+                response_bin_edges_us=tuple(focused.x),
+                response_values_per_uah=(2.,) * size,
+                response_uncertainties_per_uah=(0.1,) * size,
+                response_valid_mask=(True,) * size,
+                response_coverage_fraction=(1.,) * size))
+        bundle = replace(_bundle(), banks=tuple(records))
+        sum_nexus_runs(self.paths[:2], self.output)
+        summed = analyze_sample_nexus(self.output, bundle)
+        original = analyze_sample_nexus(self.paths[0], bundle)
+        # Counts and charges scale together, so intensities agree. Sample
+        # variance improves by three, while the shared reference term stays.
+        for combined, single in zip(summed, original):
+            np.testing.assert_allclose(combined.y, single.y, equal_nan=True)
+            reference_variance = (single.y * 0.1 / 2.) ** 2
+            expected_variance = (single.e ** 2 - reference_variance) / 3 + reference_variance
+            np.testing.assert_allclose(combined.e ** 2, expected_variance, equal_nan=True, rtol=1e-10)
+
+    def test_compatibility_errors_write_no_output(self):
+        modifications = [
+            ("detector_1/time_of_flight", lambda ds: ds.__setitem__(0, 4999.)),
+            ("detector_1/spectrum_index", lambda ds: ds.__setitem__(slice(None), ds[:][::-1])),
+            ("instrument/detector_1/distance", lambda ds: ds.__setitem__(0, ds[0] + 1)),
+            ("periods/proton_charge", lambda ds: ds.__setitem__(0, 0.)),
+            ("periods/proton_charge", lambda ds: ds.attrs.__setitem__("units", "C")),
+        ]
+        for field, modify in modifications:
+            with self.subTest(field=field):
+                _write_synthetic_nexus(self.paths[1])
+                with h5py.File(self.paths[1], "r+") as handle:
+                    modify(handle["raw_data_1/" + field])
+                with self.assertRaises(ValueError):
+                    sum_nexus_runs(self.paths[:2], self.output)
+                self.assertFalse(self.output.exists())
+                self.assertFalse(list(self.folder.glob(".simset-sum-*")))
+
+    def test_duplicate_names_paths_and_overwrites(self):
+        with self.assertRaises(ValueError):
+            validate_groups(self.folder, [(self.output.name, [self.paths[0], self.paths[0]])])
+        with self.assertRaises(ValueError):
+            validate_groups(self.folder, [(self.output.name, self.paths), (self.output.name.lower(), self.paths)])
+        for bad in ("../evil.nxs", "C:\\evil.nxs", "a.txt", "CON.nxs"):
+            with self.subTest(name=bad), self.assertRaises(ValueError):
+                output_path(self.folder, bad)
+        self.output.write_bytes(b"keep")
+        with self.assertRaises(ValueError):
+            sum_nexus_runs(self.paths, self.output)
+        self.assertEqual(self.output.read_bytes(), b"keep")
+
+    def test_overflow_and_publish_failure_cleanup(self):
+        with patch("diffraction.nexus_sum._publish", side_effect=OSError("disk error")):
+            with self.assertRaisesRegex(OSError, "disk error"):
+                sum_nexus_runs(self.paths, self.output)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.folder.glob(".simset-sum-*")))
+        for path in self.paths[:2]:
+            with h5py.File(path, "r+") as handle:
+                root = handle["raw_data_1/detector_1"]
+                data = root["counts"][:].astype(np.uint64)
+                data[:] = np.iinfo(np.uint64).max
+                del root["counts"]
+                root.create_dataset("counts", data=data)
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            sum_nexus_runs(self.paths[:2], self.output)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.folder.glob(".simset-sum-*")))
+
+
+class NexusSumDialogTests(unittest.TestCase):
+    setUp = NexusSumTests.setUp
+    tearDown = NexusSumTests.tearDown
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _wait(self, dialog):
+        deadline = time.monotonic() + 20
+        while dialog._task is not None and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(.01)
+        self.assertIsNone(dialog._task)
+
+    def test_manual_groups_save_and_partial_failure(self):
+        dialog = NexusSumDialog()
+        self.assertEqual(dialog.group_table.columnCount(), 4)
+        self.assertEqual(dialog.file_table.columnCount(), 2)
+        self.assertFalse(dialog.save_button.isEnabled())
+        dialog.folder_edit.setText(str(self.folder))
+        dialog.add_files(0, self.paths[:2])
+        self._wait(dialog)
+        dialog.duplicate_group()
+        dialog.group_table.item(1, 0).setText("ENGINX800002.nxs")
+        dialog.confirm.setChecked(True)
+        self.assertTrue(dialog.save_button.isEnabled())
+        real_sum = sum_nexus_runs
+
+        def fail_second(paths, output, progress):
+            if output.name.endswith("2.nxs"):
+                raise ValueError("simulated failure")
+            return real_sum(paths, output, progress)
+
+        with patch("diffraction.nexus_sum_dialog.sum_nexus_runs", side_effect=fail_second):
+            dialog.save_groups()
+            self.assertFalse(dialog.group_table.isEnabled())
+            dialog.reject()
+            self._wait(dialog)
+        self.assertEqual(dialog.groups[0].status, "Saved")
+        self.assertIn("simulated failure", dialog.groups[1].status)
+        self.assertEqual(dialog.saved_paths, [self.output])
+        self.assertTrue(self.output.exists())
+        self.assertFalse((self.folder / "ENGINX800002.nxs").exists())
+        dialog.close()
