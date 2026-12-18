@@ -10,8 +10,8 @@ Use **Add group**, **Remove group**, or **Duplicate group** to prepare arbitrary
 combinations such as `[1,7]`, `[2,8]`, or `[1,2,7]`. A source may occur in several
 groups, which means their results share data and are statistically correlated.
 Duplicate paths within one group are ignored by the file picker and rejected by
-the summation service. Confirm that every group represents the same sample
-position and physical condition, then choose **Sum and save**.
+the summation service. Choose **Sum and save** after selecting the desired files.
+Use each group for repeated measurements at the same sample position and condition.
 
 Reading and summation run in a background thread. The dialog cannot close while
 the operation is active. It reports individual saved files and failures. A
@@ -24,7 +24,7 @@ read or decompress the detector count arrays. Count values and cross-file
 compatibility are checked while summing, before an output is published. After
 inspection the dialog shows a completion message and restores its controls.
 A visible message explains any remaining reason **Sum and save** is disabled,
-such as an existing output name, an invalid file, or an unselected confirmation.
+such as an existing output name or an invalid file.
 
 ## Processing
 

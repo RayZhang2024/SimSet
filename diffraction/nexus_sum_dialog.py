@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QFileDialog, QHBoxLayout,
+    QAbstractItemView, QDialog, QFileDialog, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QPushButton,
     QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
@@ -41,13 +41,15 @@ class NexusSumDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Sum NeXus Runs")
-        self.resize(1000, 720)
+        self.resize(1000, 600)
         self.groups: list[SumGroup] = []
         self.sources = {}
         self.source_errors = {}
         self._task = None
         self.saved_paths: list[Path] = []
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(5)
         layout.addWidget(QLabel("Create a group for each set of repeated measurements."))
         folder = QHBoxLayout()
         folder.addWidget(QLabel("Output folder"))
@@ -62,6 +64,8 @@ class NexusSumDialog(QDialog):
         self.group_table = QTableWidget(0, 4)
         self.group_table.setHorizontalHeaderLabels(["Output file name", "NeXus files", "Total charge (µAh)", "Status"])
         self.group_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.group_table.verticalHeader().setDefaultSectionSize(26)
+        self.group_table.setMinimumHeight(110)
         self.group_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.group_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.group_table.itemSelectionChanged.connect(self._show_files)
@@ -81,6 +85,8 @@ class NexusSumDialog(QDialog):
         self.file_table = QTableWidget(0, 2)
         self.file_table.setHorizontalHeaderLabels(["File", "Charge (µAh)"])
         self.file_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.file_table.verticalHeader().setDefaultSectionSize(26)
+        self.file_table.setMinimumHeight(110)
         self.file_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.file_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         layout.addWidget(self.file_table, 2)
@@ -92,9 +98,6 @@ class NexusSumDialog(QDialog):
             self.mutation_buttons.append(button)
         files_buttons.addStretch()
         layout.addLayout(files_buttons)
-        self.confirm = QCheckBox("I confirm the runs in each group have the same sample position and conditions.")
-        self.confirm.toggled.connect(self._update_save)
-        layout.addWidget(self.confirm)
         note = QLabel("Raw counts and proton charges are summed.\nOutputs retain detector data and geometry; monitor data and experimental logs are omitted.")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -257,9 +260,9 @@ class NexusSumDialog(QDialog):
                         raise ValueError(f"{path.name}: file has not been checked.")
         except (ValueError, OSError) as exc:
             error = str(exc)
-        self.save_button.setEnabled(not error and self.confirm.isChecked() and self._task is None)
+        self.save_button.setEnabled(not error and self._task is None)
         self.save_button.setToolTip(error or "")
-        reason = error or ("Confirm that the files represent the same measurement conditions." if not self.confirm.isChecked() else "Ready to sum and save.")
+        reason = error or "Ready to sum and save."
         self.validation_message.setText("Checking files or saving…" if self._task is not None else reason)
         self.summary.setText(f"{len(self.groups)} groups • {sum(len(g.paths) for g in self.groups)} file entries • {len(self.groups)} output files")
 
@@ -270,7 +273,7 @@ class NexusSumDialog(QDialog):
         def finished():
             task = self._task
             self._task = None
-            for widget in [*self.mutation_buttons, self.group_table, self.folder_edit, self.confirm, self.cancel_button]:
+            for widget in [*self.mutation_buttons, self.group_table, self.folder_edit, self.cancel_button]:
                 widget.setEnabled(True)
             task.deleteLater()
             value, error = task.outcome
@@ -285,7 +288,7 @@ class NexusSumDialog(QDialog):
                 self._update_save()
 
         self._task.finished.connect(finished)
-        for widget in [*self.mutation_buttons, self.group_table, self.folder_edit, self.confirm, self.cancel_button, self.save_button]:
+        for widget in [*self.mutation_buttons, self.group_table, self.folder_edit, self.cancel_button, self.save_button]:
             widget.setEnabled(False)
         self._update_save()
         self._task.start()

@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import h5py
 import numpy as np
-from PyQt5.QtWidgets import QApplication, QLabel
+from PyQt5.QtWidgets import QApplication, QCheckBox, QLabel
 from PyQt5.QtCore import QTimer
 
 from diffraction.focusing import focus_enginx_bank
@@ -265,7 +265,6 @@ class NexusSumDialogTests(unittest.TestCase):
         paths = NexusSumTests._write_large_compressed_sources(self)
         dialog = NexusSumDialog()
         dialog.folder_edit.setText(str(self.folder))
-        dialog.confirm.setChecked(True)
         fourth_started = threading.Event()
         release_fourth = threading.Event()
         timer = QTimer()
@@ -316,7 +315,6 @@ class NexusSumDialogTests(unittest.TestCase):
     def test_inspection_errors_and_existing_output_have_visible_reasons(self):
         dialog = NexusSumDialog()
         dialog.folder_edit.setText(str(self.folder))
-        dialog.confirm.setChecked(True)
         with patch("diffraction.nexus_sum_dialog.inspect_source", side_effect=ValueError("unsupported detector layout")):
             dialog.add_files(0, self.paths[:2])
             self._wait(dialog)
@@ -338,13 +336,24 @@ class NexusSumDialogTests(unittest.TestCase):
         dialog = NexusSumDialog()
         self.assertEqual(dialog.group_table.columnCount(), 4)
         self.assertEqual(dialog.file_table.columnCount(), 2)
+        self.assertFalse(dialog.findChildren(QCheckBox))
+        self.assertEqual(dialog.height(), 600)
+        dialog.show()
+        self.app.processEvents()
+        self.assertLessEqual(dialog.height(), 600)
+        initial_heights = (dialog.group_table.height(), dialog.file_table.height())
+        self.assertTrue(all(height >= 110 for height in initial_heights))
+        dialog.resize(1000, 720)
+        self.app.processEvents()
+        self.assertGreater(dialog.group_table.height(), initial_heights[0])
+        self.assertGreater(dialog.file_table.height(), initial_heights[1])
         self.assertFalse(dialog.save_button.isEnabled())
         dialog.folder_edit.setText(str(self.folder))
         dialog.add_files(0, self.paths[:2])
         self._wait(dialog)
+        self.assertTrue(dialog.save_button.isEnabled(), dialog.validation_message.text())
         dialog.duplicate_group()
         dialog.group_table.item(1, 0).setText("ENGINX800002.nxs")
-        dialog.confirm.setChecked(True)
         self.assertTrue(dialog.save_button.isEnabled())
         real_sum = sum_nexus_runs
 
