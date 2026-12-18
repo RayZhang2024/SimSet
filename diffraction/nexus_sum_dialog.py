@@ -23,18 +23,18 @@ class SumGroup:
 
 class _Task(QThread):
     progress = pyqtSignal(str)
-    result = pyqtSignal(object)
 
     def __init__(self, operation, parent):
         super().__init__(parent)
         self.operation = operation
+        self.outcome = (None, "Operation did not complete.")
 
     def run(self):
         try:
             value = self.operation(self.progress.emit)
-            self.result.emit((value, None))
+            self.outcome = (value, None)
         except Exception as exc:
-            self.result.emit((None, str(exc)))
+            self.outcome = (None, str(exc))
 
 
 class NexusSumDialog(QDialog):
@@ -95,12 +95,15 @@ class NexusSumDialog(QDialog):
         self.confirm = QCheckBox("I confirm the runs in each group have the same sample position and conditions.")
         self.confirm.toggled.connect(self._update_save)
         layout.addWidget(self.confirm)
-        note = QLabel("Raw counts and proton charges are summed. Calibration is applied during analysis.\nOutputs retain detector data and geometry; monitor data and experimental logs are omitted.")
+        note = QLabel("Raw counts and proton charges are summed.\nOutputs retain detector data and geometry; monitor data and experimental logs are omitted.")
         note.setWordWrap(True)
         layout.addWidget(note)
         self.message = QLabel()
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
+        self.validation_message = QLabel()
+        self.validation_message.setWordWrap(True)
+        layout.addWidget(self.validation_message)
         footer = QHBoxLayout()
         self.summary = QLabel()
         footer.addWidget(self.summary, 1)
@@ -205,8 +208,8 @@ class NexusSumDialog(QDialog):
 
         def inspect(notify):
             results = {}
-            for path in group.paths:
-                notify(f"Checking {path.name}")
+            for position, path in enumerate(group.paths, start=1):
+                notify(f"Checking {position}/{len(group.paths)}: {path.name}")
                 try:
                     results[path] = (inspect_source(path), None)
                 except Exception as exc:
@@ -221,8 +224,13 @@ class NexusSumDialog(QDialog):
                 else:
                     self.sources.pop(path, None)
                     self.source_errors[path] = error
-            group.status = "Invalid file" if any(p in self.source_errors for p in group.paths) else "Ready to check"
+            errors = [(p, self.source_errors[p]) for p in group.paths if p in self.source_errors]
+            group.status = "Invalid file" if errors else "Files checked"
             self._refresh(row)
+            if errors:
+                self.message.setText("\n".join(f"{p.name}: {error}" for p, error in errors))
+            else:
+                self.message.setText(f"Checked {len(results)} files. File inspection complete.")
 
         self._run(inspect, finished)
 
@@ -241,19 +249,23 @@ class NexusSumDialog(QDialog):
         error = ""
         try:
             validate_groups(self.folder_edit.text(), [(g.name, g.paths) for g in self.groups])
-            if any(p not in self.sources for g in self.groups for p in g.paths):
-                raise ValueError("Some source files are invalid or have not been checked.")
+            for group in self.groups:
+                for path in group.paths:
+                    if path in self.source_errors:
+                        raise ValueError(f"{path.name}: {self.source_errors[path]}")
+                    if path not in self.sources:
+                        raise ValueError(f"{path.name}: file has not been checked.")
         except (ValueError, OSError) as exc:
             error = str(exc)
         self.save_button.setEnabled(not error and self.confirm.isChecked() and self._task is None)
         self.save_button.setToolTip(error or "")
+        reason = error or ("Confirm that the files represent the same measurement conditions." if not self.confirm.isChecked() else "Ready to sum and save.")
+        self.validation_message.setText("Checking files or saving…" if self._task is not None else reason)
         self.summary.setText(f"{len(self.groups)} groups • {sum(len(g.paths) for g in self.groups)} file entries • {len(self.groups)} output files")
 
     def _run(self, operation, callback):
         self._task = _Task(operation, self)
         self._task.progress.connect(self.message.setText)
-        result = []
-        self._task.result.connect(result.append)
 
         def finished():
             task = self._task
@@ -261,16 +273,21 @@ class NexusSumDialog(QDialog):
             for widget in [*self.mutation_buttons, self.group_table, self.folder_edit, self.confirm, self.cancel_button]:
                 widget.setEnabled(True)
             task.deleteLater()
-            value, error = result[0] if result else (None, "Operation did not complete.")
-            if error:
-                self.message.setText(error)
-            else:
-                callback(value)
-            self._update_save()
+            value, error = task.outcome
+            try:
+                if error:
+                    self.message.setText(error)
+                else:
+                    callback(value)
+            except Exception as exc:
+                self.message.setText(f"Could not update the dialog: {exc}")
+            finally:
+                self._update_save()
 
         self._task.finished.connect(finished)
         for widget in [*self.mutation_buttons, self.group_table, self.folder_edit, self.confirm, self.cancel_button, self.save_button]:
             widget.setEnabled(False)
+        self._update_save()
         self._task.start()
 
     def save_groups(self):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from dataclasses import replace
@@ -13,7 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import h5py
 import numpy as np
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QLabel
+from PyQt5.QtCore import QTimer
 
 from diffraction.focusing import focus_enginx_bank
 from diffraction.nexus import read_enginx_histogram_nexus
@@ -117,6 +119,58 @@ class NexusSumTests(unittest.TestCase):
         self.assertEqual(read_enginx_histogram_nexus(self.output).proton_charge_uah, 30.)
         print(f"Sparse compression regression: inputs={source_bytes} bytes, output={output_bytes} bytes, uncompressed uint64={expected.nbytes} bytes")
 
+    def _write_large_compressed_sources(self):
+        paths = self.paths + [self.folder / "ENGINX00383281.nxs"]
+        _write_synthetic_nexus(paths[-1])
+        for path in paths:
+            with h5py.File(path, "r+") as handle:
+                detector = handle["raw_data_1/detector_1"]
+                rows = detector["counts"].shape[1]
+                del detector["counts"]
+                counts = detector.create_dataset("counts", shape=(1, rows, 10000), dtype="u4",
+                    chunks=(1, 16, 2048), compression="gzip", shuffle=True)
+                counts[0, 0, 0] = 4
+                counts[0, -1, -1] = 7
+                counts.attrs["units"] = "counts"
+                del detector["time_of_flight"]
+                detector.create_dataset("time_of_flight", data=np.linspace(5000., 45000., 10001)).attrs["units"] = "microsecond"
+        return paths
+
+    def test_inspection_validates_metadata_without_reading_large_counts(self):
+        paths = self._write_large_compressed_sources()
+        original_getitem = h5py.Dataset.__getitem__
+
+        def no_counts(dataset, key, *args, **kwargs):
+            if dataset.name == "/raw_data_1/detector_1/counts":
+                raise AssertionError("File inspection must not decompress counts.")
+            return original_getitem(dataset, key, *args, **kwargs)
+
+        started = time.perf_counter()
+        with patch.object(h5py.Dataset, "__getitem__", no_counts):
+            for path in paths:
+                source = inspect_source(path)
+                self.assertEqual(source.shape, (1, 2509, 10000))
+        print(f"Metadata inspection: four 100 MB logical histogram files checked in {time.perf_counter() - started:.3f}s without any count reads")
+        modifications = [
+            ("detector_1/spectrum_index", lambda ds: ds.__setitem__(0, ds[1])),
+            ("instrument/detector_1/polar_angle", lambda ds: ds.__setitem__(0, np.nan)),
+            ("instrument/detector_1/azimuthal_angle", lambda ds: ds.attrs.__setitem__("units", "radian")),
+        ]
+        for field, modify in modifications:
+            _write_synthetic_nexus(self.paths[0])
+            with h5py.File(self.paths[0], "r+") as handle:
+                modify(handle["raw_data_1/" + field])
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                inspect_source(self.paths[0])
+        _write_synthetic_nexus(self.paths[0])
+        with h5py.File(self.paths[0], "r+") as handle:
+            detector = handle["raw_data_1/detector_1"]
+            shape = detector["counts"].shape
+            del detector["counts"]
+            detector.create_dataset("counts", shape=shape, dtype="f8")
+        with self.assertRaisesRegex(ValueError, "integer data type"):
+            inspect_source(self.paths[0])
+
     def test_combined_analysis_intensity_and_shared_reference_error(self):
         run = read_enginx_histogram_nexus(self.paths[0])
         records = []
@@ -206,6 +260,79 @@ class NexusSumDialogTests(unittest.TestCase):
             self.app.processEvents()
             time.sleep(.01)
         self.assertIsNone(dialog._task)
+
+    def test_four_large_files_complete_and_reenable_save(self):
+        paths = NexusSumTests._write_large_compressed_sources(self)
+        dialog = NexusSumDialog()
+        dialog.folder_edit.setText(str(self.folder))
+        dialog.confirm.setChecked(True)
+        fourth_started = threading.Event()
+        release_fourth = threading.Event()
+        timer = QTimer()
+        ticks = []
+        timer.timeout.connect(lambda: ticks.append(1))
+        timer.start(5)
+        original_getitem = h5py.Dataset.__getitem__
+
+        def no_counts(dataset, key, *args, **kwargs):
+            if dataset.name == "/raw_data_1/detector_1/counts":
+                raise AssertionError("Inspection must not read counts.")
+            return original_getitem(dataset, key, *args, **kwargs)
+
+        def inspect(path):
+            if path == paths[-1]:
+                fourth_started.set()
+                if not release_fourth.wait(5):
+                    raise RuntimeError("Test release timed out.")
+            return inspect_source(path)
+
+        try:
+            with patch.object(h5py.Dataset, "__getitem__", no_counts), patch("diffraction.nexus_sum_dialog.inspect_source", side_effect=inspect):
+                dialog.add_files(0, paths)
+                deadline = time.monotonic() + 5
+                while not fourth_started.is_set() and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(.01)
+                self.app.processEvents()
+                self.assertTrue(fourth_started.is_set())
+                self.assertIn(paths[-1].name, dialog.message.text())
+                self.assertFalse(dialog.save_button.isEnabled())
+                self.assertTrue(ticks, "The GUI event loop should remain responsive.")
+                release_fourth.set()
+                self._wait(dialog)
+            self.assertTrue(dialog.save_button.isEnabled(), dialog.validation_message.text())
+            self.assertTrue(dialog.group_table.isEnabled())
+            self.assertEqual(len(dialog.sources), 4)
+            self.assertEqual(dialog.groups[0].status, "Files checked")
+            self.assertIn("inspection complete", dialog.message.text())
+            self.assertEqual(dialog.validation_message.text(), "Ready to sum and save.")
+            self.assertNotIn("Calibration is applied", " ".join(label.text() for label in dialog.findChildren(QLabel)))
+        finally:
+            release_fourth.set()
+            self._wait(dialog)
+            timer.stop()
+            dialog.close()
+
+    def test_inspection_errors_and_existing_output_have_visible_reasons(self):
+        dialog = NexusSumDialog()
+        dialog.folder_edit.setText(str(self.folder))
+        dialog.confirm.setChecked(True)
+        with patch("diffraction.nexus_sum_dialog.inspect_source", side_effect=ValueError("unsupported detector layout")):
+            dialog.add_files(0, self.paths[:2])
+            self._wait(dialog)
+        self.assertFalse(dialog.save_button.isEnabled())
+        self.assertTrue(dialog.group_table.isEnabled())
+        self.assertIn("unsupported detector layout", dialog.message.text())
+        self.assertIn("unsupported detector layout", dialog.validation_message.text())
+        dialog.add_files(0, self.paths[:2])
+        self._wait(dialog)
+        self.assertTrue(dialog.save_button.isEnabled())
+        self.output.write_bytes(b"existing")
+        dialog._update_save()
+        self.assertFalse(dialog.save_button.isEnabled())
+        self.assertIn("Output already exists", dialog.validation_message.text())
+        self.assertNotIn("Checking", dialog.message.text())
+        dialog.close()
 
     def test_manual_groups_save_and_partial_failure(self):
         dialog = NexusSumDialog()

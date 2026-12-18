@@ -14,7 +14,10 @@ from typing import Callable, Sequence
 import h5py
 import numpy as np
 
-from .nexus import read_enginx_histogram_nexus
+from .nexus import (
+    DEFAULT_ENGINX_PROFILE, _decoded_scalar, _required, _units, _validate_edges,
+    read_enginx_histogram_nexus,
+)
 
 
 @dataclass(frozen=True)
@@ -26,24 +29,78 @@ class NexusSource:
 
 
 def inspect_source(path: str | Path) -> NexusSource:
+    """Validate histogram metadata without reading or decompressing counts.
+
+    Count values are checked in bounded blocks by sum_nexus_runs when saving.
+    """
     path = Path(path).resolve(strict=True)
-    # Reuse the reader's instrument, units, layout and bank validation.
-    run = read_enginx_histogram_nexus(path)
     with h5py.File(path, "r") as handle:
+        if "raw_data_1" not in handle:
+            raise ValueError("Unsupported NXS layout: missing /raw_data_1.")
         root = handle["raw_data_1"]
-        charges = np.asarray(root["periods/proton_charge"], dtype=float).reshape(-1)
-        shape = tuple(root["detector_1/counts"].shape)
-        unit = root["detector_1/counts"].attrs.get("units", "counts")
-        if isinstance(unit, bytes):
-            unit = unit.decode("ascii")
-        if str(unit).lower() != "counts":
+        counts = _required(root, "detector_1/counts")
+        shape = tuple(counts.shape)
+        if counts.ndim != 3 or any(size <= 0 for size in shape):
+            raise ValueError("Detector counts must be nonempty period × spectrum × TOF-bin histograms.")
+        if counts.dtype.kind not in "iu":
+            raise ValueError("Raw counts must have an integer data type.")
+        if _units(counts).lower() not in {"", "counts"}:
             raise ValueError(f"{path.name}: expected raw count units.")
+        tof = _required(root, "detector_1/time_of_flight")
+        if _units(tof).lower() not in {"microsecond", "microseconds", "us", "µs"}:
+            raise ValueError("Unsupported time_of_flight units.")
+        edges = np.asarray(tof, dtype=float)
+        _validate_edges(edges)
+        if edges.size != shape[2] + 1:
+            raise ValueError("NXS time_of_flight must contain histogram edges (counts bins + 1).")
+        ids_dataset = _required(root, "detector_1/spectrum_index")
+        if ids_dataset.dtype.kind not in "iu":
+            raise ValueError("Spectrum IDs must have an integer data type.")
+        ids = np.asarray(ids_dataset, dtype=np.int64)
+        if ids.shape != (shape[1],) or np.unique(ids).size != shape[1]:
+            raise ValueError("NXS spectrum_index must contain one unique ID per histogram row.")
+        geometry = {}
+        for field, units in (("distance", {"metre", "meter", "m"}),
+                             ("polar_angle", {"degree", "degrees", "deg"}),
+                             ("azimuthal_angle", {"degree", "degrees", "deg"})):
+            dataset = _required(root, f"instrument/detector_1/{field}")
+            if _units(dataset).lower() not in units:
+                raise ValueError(f"Unsupported detector {field} units.")
+            values = np.asarray(dataset, dtype=float)
+            if values.shape != (shape[1],) or not np.all(np.isfinite(values)):
+                raise ValueError(f"{path.name}: detector {field} must have one finite value per spectrum.")
+            geometry[field] = values
+        for bank, first_id, last_id, _name in DEFAULT_ENGINX_PROFILE.bank_spectrum_ranges:
+            mask = (ids >= first_id) & (ids <= last_id)
+            if np.count_nonzero(mask) != last_id - first_id + 1:
+                raise ValueError(f"ENGIN-X bank {bank} requires spectrum IDs {first_id}-{last_id}.")
+            angles = geometry["polar_angle"][mask]
+            if (np.any(np.sign(angles) != (1 if bank == 1 else -1))
+                    or np.any(np.abs(angles) < 75) or np.any(np.abs(angles) > 105)):
+                raise ValueError(f"Bank {bank} does not have the expected diffraction angles.")
+            if np.any(geometry["distance"][mask] <= 0):
+                raise ValueError(f"Bank {bank} contains invalid sample-to-detector distances.")
+        first_id, last_id = DEFAULT_ENGINX_PROFILE.transmission_spectrum_range
+        transmission = (ids >= first_id) & (ids <= last_id)
+        if np.any(transmission) and not np.all(np.isclose(np.abs(geometry["polar_angle"][transmission]), 180.)):
+            raise ValueError("Configured transmission spectrum IDs are not at 180 degrees.")
+        charge_dataset = _required(root, "periods/proton_charge")
+        if _units(charge_dataset).lower() not in {"uah", "µah"}:
+            raise ValueError("Unsupported proton-charge units.")
+        charges = np.asarray(charge_dataset, dtype=float).reshape(-1)
+        if charges.size != shape[0]:
+            raise ValueError("NXS periods/proton_charge does not match the number of periods.")
         if not np.all(np.isfinite(charges) & (charges > 0)):
             raise ValueError(f"{path.name}: every period must have positive finite charge.")
-        for field in ("polar_angle", "azimuthal_angle", "distance"):
-            if not np.all(np.isfinite(root[f"instrument/detector_1/{field}"][:])):
-                raise ValueError(f"{path.name}: nonfinite detector geometry.")
-    return NexusSource(path, run.run_number, tuple(charges), shape)
+        if "source_detector_distance" in root["instrument/detector_1"]:
+            value = np.asarray(root["instrument/detector_1/source_detector_distance"], dtype=float).reshape(-1)
+            if value.size == 0 or not np.isfinite(value[0]):
+                raise ValueError("Invalid source_detector_distance metadata.")
+        run_dataset = _required(root, "run_number")
+        if run_dataset.size < 1:
+            raise ValueError("NXS run_number is empty.")
+        run_number = _decoded_scalar(run_dataset)
+    return NexusSource(path, run_number, tuple(charges), shape)
 
 
 def output_path(folder: str | Path, name: str) -> Path:

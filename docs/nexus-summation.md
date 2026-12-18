@@ -18,6 +18,14 @@ the operation is active. It reports individual saved files and failures. A
 successful group remains saved when another group fails. Recreate or edit the
 remaining groups to retry them. Outputs are never silently overwritten.
 
+Adding files checks the layout, data type, histogram dimensions, spectrum IDs,
+TOF edges, detector geometry, units and charges using metadata only. It does not
+read or decompress the detector count arrays. Count values and cross-file
+compatibility are checked while summing, before an output is published. After
+inspection the dialog shows a completion message and restores its controls.
+A visible message explains any remaining reason **Sum and save** is disabled,
+such as an existing output name, an invalid file, or an unselected confirmation.
+
 ## Processing
 
 No calibration is needed to sum raw histograms. Each period's detector counts
