@@ -86,8 +86,8 @@ class ExportNexusDialog(QDialog):
         form.addRow("Output folder", self._row(self.folder_edit, browse))
 
         self.format_combo = QComboBox()
-        self.format_combo.addItem("CSV (.csv)", ",")
-        self.format_combo.addItem("Tab-separated TXT (.txt)", "\t")
+        self.format_combo.addItem("CSV (.csv, comma-separated)", ",")
+        self.format_combo.addItem("Tab-separated TXT (.txt, no commas)", "\t")
         self.bank1 = QCheckBox("Bank 1")
         self.bank2 = QCheckBox("Bank 2")
         self.bank1.setChecked(True)
@@ -134,6 +134,7 @@ class ExportNexusDialog(QDialog):
         form.addRow(self.extrapolate)
         self.columns_label = QLabel()
         form.addRow(self.columns_label)
+        form.addRow(QLabel("Rows containing NaN or infinite values in any exported column are omitted."))
         form.addRow(QLabel("One file per source and bank, e.g. ENGINX800001_bank1.csv, plus a JSON metadata file."))
         layout.addWidget(self.controls)
         self.progress_bar = QProgressBar()

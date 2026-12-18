@@ -42,18 +42,32 @@ def _load_named_export(path: Path) -> Optional[FocusedSpectrum]:
     sidecar = path.with_suffix(path.suffix + ".json")
     if sidecar.exists():
         payload = json.loads(sidecar.read_text(encoding="utf-8"))
-        if payload.get("format") != "SimSet bank spectrum" or payload.get("version") != 1:
+        if payload.get("format") != "SimSet bank spectrum" or payload.get("version") not in (1, 2):
             raise ValueError("Unsupported spectrum export metadata.")
         if payload.get("data_sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
             raise ValueError("Spectrum file no longer matches its metadata sidecar.")
         if payload.get("columns") != columns:
             raise ValueError("Spectrum metadata columns do not match the data.")
         candidate = np.asarray(payload["tof_bin_edges_us"], dtype=float)
-        if candidate.shape != (tof.size+1,) or np.any(~np.isfinite(candidate)) or np.any(np.diff(candidate) <= 0):
+        if candidate.ndim != 1 or candidate.size < 2 or np.any(~np.isfinite(candidate)) or np.any(np.diff(candidate) <= 0):
             raise ValueError("Invalid spectrum bin edges in metadata.")
-        if not np.allclose(0.5*(candidate[1:]+candidate[:-1]), tof, rtol=1e-12, atol=1e-9):
+        original_count = candidate.size - 1
+        if payload.get("version") == 2:
+            raw_indices = np.asarray(payload.get("exported_row_indices", []))
+            if (raw_indices.shape != tof.shape or raw_indices.dtype.kind not in "iu"
+                    or np.any(raw_indices < 0) or np.any(raw_indices >= original_count)
+                    or np.any(np.diff(raw_indices) <= 0)
+                    or payload.get("original_row_count") != original_count):
+                raise ValueError("Invalid exported-row index map in metadata.")
+            row_indices = raw_indices.astype(np.int64)
+        else:
+            row_indices = np.arange(original_count)
+        if row_indices.size != tof.size or not np.allclose((0.5*(candidate[1:]+candidate[:-1]))[row_indices], tof, rtol=1e-12, atol=1e-9):
             raise ValueError("Metadata bin edges do not match exported TOF centres.")
-        x, edges = candidate, True
+        if np.array_equal(row_indices, np.arange(original_count)):
+            x, edges = candidate, True
+        # Filtered rows can have interior gaps. Keep their centres as point data;
+        # attaching the full edge array would pair intensities with the wrong bins.
         metadata.update(payload)
         metadata["spectrum_export"] = True
         if payload.get("calibration"):

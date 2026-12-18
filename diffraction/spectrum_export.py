@@ -21,7 +21,7 @@ from .raw_workflow import (
 )
 
 EXPORT_FORMAT = "SimSet bank spectrum"
-EXPORT_VERSION = 1
+EXPORT_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -92,7 +92,7 @@ def prepare_bank_export(run: RawEnginXNexusRun, bank: int, options: ExportOption
         except ValueError as exc:
             if "no bins with full shared detector coverage" not in str(exc):
                 raise
-            # A completely disjoint reference still permits a full-grid NaN export.
+            # Keep full-grid masks here; the writer reports an error if no rows survive.
             spectrum = replace(focused, y=np.full(focused.y.shape, np.nan), e=np.full(focused.y.shape, np.nan))
     else:
         spectrum = focused
@@ -138,7 +138,7 @@ def prepare_bank_export(run: RawEnginXNexusRun, bank: int, options: ExportOption
         "tof_definition": "Bank-equivalent focused TOF bin centre, microseconds",
         "d_spacing_units": "angstrom", "calibration": calibration_info,
         "focusing": focused.metadata,
-        "coverage_policy": "Keep every sample-grid row; incomplete detector support masks intensity and error as NaN. Never extrapolate reference response.",
+        "coverage_policy": "Process the full sample grid; incomplete detector support masks intensity and error. Numeric output omits nonfinite rows and records their original-grid index map. Never extrapolate reference response.",
     }
     return columns, np.column_stack(arrays), metadata
 
@@ -175,6 +175,18 @@ def write_export_pair(path: Path, columns: list[str], values: np.ndarray, metada
     On ordinary failures remove our published sidecar. A hard interruption can leave
     an orphan sidecar, but cannot expose numeric data without completed metadata.
     """
+    values = np.asarray(values, dtype=float)
+    if values.ndim != 2 or values.shape[1] != len(columns):
+        raise ValueError("Export values must match the selected columns.")
+    row_indices = np.flatnonzero(np.all(np.isfinite(values), axis=1))
+    if not row_indices.size:
+        raise ValueError("No valid rows remain after removing NaN or infinite values. Check TOF coverage and calibration settings.")
+    payload = dict(metadata)
+    payload["version"] = EXPORT_VERSION
+    payload["exported_row_indices"] = row_indices.tolist()
+    payload["original_row_count"] = int(values.shape[0])
+    payload["omitted_row_count"] = int(values.shape[0] - row_indices.size)
+    payload["row_policy"] = "Numeric output contains only rows finite in every selected column. Indices map to the original full-grid bin edges and masks."
     sidecar = path.with_suffix(path.suffix + ".json")
     temporary = []
     linked_metadata = False
@@ -183,10 +195,9 @@ def write_export_pair(path: Path, columns: list[str], values: np.ndarray, metada
             temporary.append(Path(handle.name))
             writer = csv.writer(handle, delimiter=delimiter)
             writer.writerow(columns)
-            writer.writerows([[format(float(v), ".17g") for v in row] for row in values])
+            writer.writerows([[format(float(v), ".17g") for v in row] for row in values[row_indices]])
             handle.flush()
             os.fsync(handle.fileno())
-        payload = dict(metadata)
         payload["data_sha256"] = hashlib.sha256(temporary[0].read_bytes()).hexdigest()
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=".simset-export-", delete=False) as handle:
             temporary.append(Path(handle.name))

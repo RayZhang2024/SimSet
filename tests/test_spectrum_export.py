@@ -138,23 +138,70 @@ class SpectrumExportTests(unittest.TestCase):
             cols, values, meta = prepare_bank_export(self.run,1,options,self.bundle)
             path = self.folder / ("export"+extension)
             write_export_pair(path,cols,values,meta,delimiter)
+            kept = np.flatnonzero(np.isfinite(values).all(axis=1))
+            expected = values[kept]
             loaded = load_focused_spectrum(path)
-            np.testing.assert_allclose(loaded.y,values[:,2],equal_nan=True)
-            np.testing.assert_allclose(loaded.e,values[:,3],equal_nan=True)
-            np.testing.assert_allclose(loaded.axis_values(AXIS_D_SPACING),values[:,1],equal_nan=True)
-            np.testing.assert_allclose(loaded.x,self.run.tof_edges_us)
+            np.testing.assert_allclose(loaded.y,expected[:,2])
+            np.testing.assert_allclose(loaded.e,expected[:,3])
+            np.testing.assert_allclose(loaded.axis_values(AXIS_D_SPACING),expected[:,1])
+            np.testing.assert_allclose(loaded.x,expected[:,0])
+            self.assertFalse(loaded.x_is_edges)
+            np.testing.assert_allclose(loaded.metadata["tof_bin_edges_us"],self.run.tof_edges_us)
+            self.assertEqual(loaded.metadata["exported_row_indices"],kept.tolist())
+            self.assertNotIn("nan",path.read_text().lower())
+            if delimiter == "\t":
+                self.assertNotIn(",",path.read_text())
             self.assertEqual(loaded.bank_number,1)
             self.assertEqual(loaded.metadata["proton_charge_units"], "uAh")
             sidecar = path.with_suffix(extension+".json")
             sidecar.unlink()
             plain = load_focused_spectrum(path)
-            np.testing.assert_allclose(plain.y, values[:,2])
-            np.testing.assert_allclose(plain.e, values[:,3])
-            np.testing.assert_allclose(plain.axis_values(AXIS_D_SPACING),values[:,1],equal_nan=True)
+            np.testing.assert_allclose(plain.y, expected[:,2])
+            np.testing.assert_allclose(plain.e, expected[:,3])
+            np.testing.assert_allclose(plain.axis_values(AXIS_D_SPACING),expected[:,1])
         # Legacy three-column text keeps positional interpretation.
         old = self.folder/"legacy.txt"
         old.write_text("100 20 2\n200 30 3\n")
         np.testing.assert_array_equal(load_focused_spectrum(old).e,[2,3])
+
+    def test_filtered_internal_gaps_preserve_full_grid_map_and_reject_invalid_map(self):
+        cols, values, meta = prepare_bank_export(self.run,1,ExportOptions())
+        values[1,1] = np.nan
+        values[3,2] = np.inf
+        path = self.folder/"gaps.csv"
+        write_export_pair(path,cols,values,meta,",")
+        sidecar = path.with_suffix(".csv.json")
+        saved = json.loads(sidecar.read_text())
+        self.assertEqual(saved["exported_row_indices"],[0,2,4])
+        self.assertEqual(saved["omitted_row_count"],2)
+        self.assertEqual(saved["original_row_count"],5)
+        loaded = load_focused_spectrum(path)
+        self.assertFalse(loaded.x_is_edges)
+        np.testing.assert_allclose(loaded.x,values[[0,2,4],0])
+        np.testing.assert_allclose(loaded.y,values[[0,2,4],1])
+        saved["exported_row_indices"] = [0,2,9]
+        sidecar.write_text(json.dumps(saved))
+        with self.assertRaisesRegex(ValueError,"index map"):
+            load_focused_spectrum(path)
+
+    def test_all_invalid_rows_do_not_create_files_and_legacy_full_grid_still_imports(self):
+        cols, values, meta = prepare_bank_export(self.run,1,ExportOptions())
+        path = self.folder/"empty.csv"
+        with self.assertRaisesRegex(ValueError,"No valid rows"):
+            write_export_pair(path,cols,np.full_like(values,np.nan),meta,",")
+        self.assertFalse(path.exists())
+        self.assertFalse(path.with_suffix(".csv.json").exists())
+        path = self.folder/"full.csv"
+        write_export_pair(path,cols,values,meta,",")
+        loaded = load_focused_spectrum(path)
+        self.assertTrue(loaded.x_is_edges)
+        np.testing.assert_allclose(loaded.x,self.run.tof_edges_us)
+        sidecar = path.with_suffix(".csv.json")
+        payload = json.loads(sidecar.read_text())
+        payload["version"] = 1
+        payload.pop("exported_row_indices")
+        sidecar.write_text(json.dumps(payload))
+        self.assertTrue(load_focused_spectrum(path).x_is_edges)
 
     def test_metadata_hash_tamper_and_pair_failure_cleanup(self):
         cols, data, meta = prepare_bank_export(self.run,1,ExportOptions())
