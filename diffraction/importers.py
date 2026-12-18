@@ -1,12 +1,87 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import json
 from pathlib import Path
 from typing import Iterable, Optional
 
 import numpy as np
 
-from .models import AXIS_D_SPACING, AXIS_TOF, FocusedSpectrum
+from .models import AXIS_D_SPACING, AXIS_TOF, FocusedSpectrum, InstrumentCalibration
+
+
+def _load_named_export(path: Path) -> Optional[FocusedSpectrum]:
+    """Recognise the explicit export schema before the legacy positional reader."""
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        first = handle.readline().strip()
+        delimiter = "," if "," in first else "\t"
+        columns = [value.strip() for value in first.split(delimiter)]
+        expected = ["TOF_us", "intensity", "intensity_error"]
+        if columns not in (expected, ["TOF_us", "d_spacing_A", "intensity", "intensity_error"]):
+            return None
+        reader = csv.reader(handle, delimiter=delimiter)
+        rows = []
+        for row in reader:
+            if not row or all(not value.strip() for value in row):
+                continue
+            if len(row) != len(columns):
+                raise ValueError("Export row does not match its named columns.")
+            rows.append([float(value) for value in row])
+    if not rows:
+        raise ValueError("Export contains no spectrum rows.")
+    values = np.asarray(rows, dtype=float)
+    tof, y, e = values[:, 0], values[:, -2], values[:, -1]
+    if np.any(~np.isfinite(tof)) or np.any(np.diff(tof) <= 0):
+        raise ValueError("Export TOF centres must be finite and strictly increasing.")
+    if np.any(np.isfinite(e) & (e < 0)):
+        raise ValueError("Export intensity errors cannot be negative.")
+    metadata = {"spectrum_export": True}
+    calibration = None
+    x, edges = tof, False
+    sidecar = path.with_suffix(path.suffix + ".json")
+    if sidecar.exists():
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        if payload.get("format") != "SimSet bank spectrum" or payload.get("version") not in (1, 2):
+            raise ValueError("Unsupported spectrum export metadata.")
+        if payload.get("data_sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
+            raise ValueError("Spectrum file no longer matches its metadata sidecar.")
+        if payload.get("columns") != columns:
+            raise ValueError("Spectrum metadata columns do not match the data.")
+        candidate = np.asarray(payload["tof_bin_edges_us"], dtype=float)
+        if candidate.ndim != 1 or candidate.size < 2 or np.any(~np.isfinite(candidate)) or np.any(np.diff(candidate) <= 0):
+            raise ValueError("Invalid spectrum bin edges in metadata.")
+        original_count = candidate.size - 1
+        if payload.get("version") == 2:
+            raw_indices = np.asarray(payload.get("exported_row_indices", []))
+            if (raw_indices.shape != tof.shape or raw_indices.dtype.kind not in "iu"
+                    or np.any(raw_indices < 0) or np.any(raw_indices >= original_count)
+                    or np.any(np.diff(raw_indices) <= 0)
+                    or payload.get("original_row_count") != original_count):
+                raise ValueError("Invalid exported-row index map in metadata.")
+            row_indices = raw_indices.astype(np.int64)
+        else:
+            row_indices = np.arange(original_count)
+        if row_indices.size != tof.size or not np.allclose((0.5*(candidate[1:]+candidate[:-1]))[row_indices], tof, rtol=1e-12, atol=1e-9):
+            raise ValueError("Metadata bin edges do not match exported TOF centres.")
+        if np.array_equal(row_indices, np.arange(original_count)):
+            x, edges = candidate, True
+        # Filtered rows can have interior gaps. Keep their centres as point data;
+        # attaching the full edge array would pair intensities with the wrong bins.
+        metadata.update(payload)
+        metadata["spectrum_export"] = True
+        if payload.get("calibration"):
+            calibration = InstrumentCalibration(**payload["calibration"]["coefficients"])
+            metadata["calibration_application_count"] = 1
+    if "d_spacing_A" in columns:
+        # Preserve exported NaN/extrapolation decisions even when switching plot axes.
+        metadata["exported_d_spacing"] = values[:, 1].tolist()
+    return FocusedSpectrum(
+        source_path=path, x=x, y=y, e=e, x_is_edges=edges, native_axis=AXIS_TOF,
+        calibration=calibration, metadata=metadata, run_number=metadata.get("run_number"),
+        bank_number=metadata.get("bank_number"), bank_name=metadata.get("bank_name"),
+        x_label="Time-of-Flight (microsecond)", y_label=metadata.get("intensity_definition", "Intensity"),
+    )
 from .open_genie_his import read_his_spectrum
 
 
@@ -100,6 +175,10 @@ def _load_csv(path: Path) -> FocusedSpectrum:
 def load_focused_spectrum(path: str | Path) -> FocusedSpectrum:
     source_path = Path(path)
     suffix = source_path.suffix.lower()
+    if suffix in {".csv", ".txt", ".dat", ".xye"}:
+        exported = _load_named_export(source_path)
+        if exported is not None:
+            return exported
     if suffix == ".his":
         return read_his_spectrum(source_path)
     if suffix == ".csv":
