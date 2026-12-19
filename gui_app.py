@@ -4386,6 +4386,7 @@ class MainWindow(QMainWindow):
         self.instrument_setup_dialog = None
         self.settings_dialog = None
         self.count_time_material_proxy = None
+        self._setup_proxy_refreshers = []
         self.setup_group = None
         self.point_picker_panel = None
         self._initial_sizes_applied = False
@@ -5246,6 +5247,7 @@ class MainWindow(QMainWindow):
 
         proxy.valueChanged.connect(sync_target)
         target.valueChanged.connect(sync_proxy)
+        self._setup_proxy_refreshers.append(lambda: sync_proxy(target.value()))
 
     def _bind_combo_box_proxy(self, proxy: QComboBox, target: QComboBox) -> None:
         def sync_proxy(text: str) -> None:
@@ -5261,6 +5263,7 @@ class MainWindow(QMainWindow):
 
         proxy.currentTextChanged.connect(sync_target)
         target.currentTextChanged.connect(sync_proxy)
+        self._setup_proxy_refreshers.append(lambda: sync_proxy(target.currentText()))
 
     def _build_point_picker_tab(self) -> QWidget:
         tab = QWidget()
@@ -8376,6 +8379,11 @@ class MainWindow(QMainWindow):
         finally:
             for combo, previous_state in combo_states:
                 combo.blockSignals(previous_state)
+
+        # Loading blocks the normal change signals. Mirror restored values only
+        # after the embedded material profiles and combo selections are in place.
+        for refresh_proxy in self._setup_proxy_refreshers:
+            refresh_proxy()
 
         saved_sampling_step = setup.get("path_sampling_step_deg")
         sampling_migrated = saved_sampling_step is None or float(saved_sampling_step) == 4.0
