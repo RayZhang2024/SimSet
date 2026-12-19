@@ -1,30 +1,33 @@
 # Sum repeated NeXus runs
 
-In the Diffraction Fitting tab, choose **File > Sum NeXus Runs…**. Choose an
-existing output folder, then add files to each manual group. Edit its output
-name, for example `ENGINX800001.nxs`. The name identifies a derived dataset and
-does not represent an acquired ISIS run number. The lower table shows each
-source file and its charge summed across all periods.
+Choose **File > Sum NeXus Runs** in the diffraction tab. Select an existing
+source folder and output folder. In Excel, copy a rectangle without headings
+and press **Ctrl+V** on the first output cell. The table grows in both
+directions automatically. For example:
 
-Use **Add group**, **Remove group**, or **Duplicate group** to prepare arbitrary
-combinations such as `[1,7]`, `[2,8]`, or `[1,2,7]`. A source may occur in several
-groups, which means their results share data and are statistically correlated.
-Duplicate paths within one group are ignored by the file picker and rejected by
-the summation service. Choose **Sum and save** after selecting the desired files.
-Use each group for repeated measurements at the same sample position and condition.
+| Output file name | Dataset 1 | Dataset 2 | Dataset 3 |
+| --- | --- | --- | --- |
+| ENGINX800001 | ENGINX00383279 | ENGINX00383285 | |
+| ENGINX800002 | 383280 | 383286 | 383292 |
 
-Reading and summation run in a background thread. The dialog cannot close while
-the operation is active. It reports individual saved files and failures. A
-successful group remains saved when another group fails. Recreate or edit the
-remaining groups to retry them. Outputs are never silently overwritten.
+Numeric input 383280 refers to `ENGINX00383280.nxs`. Source and output
+names may include or omit `.nxs`. The output stem is preserved as typed.
+Use file names only, without directories. Each output identifies a derived
+dataset. Combine at least two distinct runs acquired under the same conditions
+at the same sample position. Runs shared across rows produce correlated results.
 
-Adding files checks the layout, data type, histogram dimensions, spectrum IDs,
-TOF edges, detector geometry, units and charges using metadata only. It does not
-read or decompress the detector count arrays. Count values and cross-file
-compatibility are checked while summing, before an output is published. After
-inspection the dialog shows a completion message and restores its controls.
-A visible message explains any remaining reason **Sum and save** is disabled,
-such as an existing output name or an invalid file.
+Paste into any editable cell to replace a block. Blank cells in the pasted
+rectangle clear existing entries. Empty rows and gaps between datasets are
+ignored. Use **Ctrl+C**, **Ctrl+A**, **Delete**, or the row and column buttons
+to edit the plan. The first and last columns are protected against removal.
+
+**Validate** checks the files and compatibility in the background using
+metadata only. Hover over a highlighted cell or status for details. After edits
+or a folder change, validate again before **Sum and save**. During saving the
+service rechecks each group and verifies detector counts. If one row fails,
+correct it and validate again. Unchanged saved rows are skipped on retry.
+Existing files are protected against replacement. The dialog stays open
+until background work finishes.
 
 ## Processing
 

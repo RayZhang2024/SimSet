@@ -15,7 +15,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import h5py
 import numpy as np
 from PyQt5.QtWidgets import QApplication, QCheckBox, QLabel
-from PyQt5.QtCore import QTimer
+from PyQt5.QtCore import QTimer, Qt
+from PyQt5.QtTest import QTest
 
 from diffraction.focusing import focus_enginx_bank
 from diffraction.nexus import read_enginx_histogram_nexus
@@ -286,8 +287,10 @@ class NexusSumDialogTests(unittest.TestCase):
             return inspect_source(path)
 
         try:
-            with patch.object(h5py.Dataset, "__getitem__", no_counts), patch("diffraction.nexus_sum_dialog.inspect_source", side_effect=inspect):
-                dialog.add_files(0, paths)
+            with patch.object(h5py.Dataset, "__getitem__", no_counts), patch("diffraction.nexus_sum_plan.inspect_source", side_effect=inspect):
+                dialog.source_edit.setText(str(self.folder))
+                dialog.group_table.paste("result\t" + "\t".join(p.name for p in paths))
+                dialog.validate()
                 deadline = time.monotonic() + 5
                 while not fourth_started.is_set() and time.monotonic() < deadline:
                     self.app.processEvents()
@@ -299,12 +302,10 @@ class NexusSumDialogTests(unittest.TestCase):
                 self.assertTrue(ticks, "The GUI event loop should remain responsive.")
                 release_fourth.set()
                 self._wait(dialog)
-            self.assertTrue(dialog.save_button.isEnabled(), dialog.validation_message.text())
+            self.assertTrue(dialog.save_button.isEnabled(), dialog.message.text())
             self.assertTrue(dialog.group_table.isEnabled())
-            self.assertEqual(len(dialog.sources), 4)
-            self.assertEqual(dialog.groups[0].status, "Files checked")
-            self.assertIn("inspection complete", dialog.message.text())
-            self.assertEqual(dialog.validation_message.text(), "Ready to sum and save.")
+            self.assertEqual(dialog.group_table.value(0, dialog.group_table.status), "Ready")
+            self.assertIn("Validation complete", dialog.message.text())
             self.assertNotIn("Calibration is applied", " ".join(label.text() for label in dialog.findChildren(QLabel)))
         finally:
             release_fourth.set()
@@ -312,64 +313,137 @@ class NexusSumDialogTests(unittest.TestCase):
             timer.stop()
             dialog.close()
 
-    def test_inspection_errors_and_existing_output_have_visible_reasons(self):
+    def dialog(self):
         dialog = NexusSumDialog()
+        self.addCleanup(dialog.close)
+        dialog.source_edit.setText(str(self.folder))
         dialog.folder_edit.setText(str(self.folder))
-        with patch("diffraction.nexus_sum_dialog.inspect_source", side_effect=ValueError("unsupported detector layout")):
-            dialog.add_files(0, self.paths[:2])
-            self._wait(dialog)
-        self.assertFalse(dialog.save_button.isEnabled())
-        self.assertTrue(dialog.group_table.isEnabled())
-        self.assertIn("unsupported detector layout", dialog.message.text())
-        self.assertIn("unsupported detector layout", dialog.validation_message.text())
-        dialog.add_files(0, self.paths[:2])
-        self._wait(dialog)
-        self.assertTrue(dialog.save_button.isEnabled())
+        return dialog
+
+    def test_excel_paste_expands_from_active_cell_and_preserves_status(self):
+        d = self.dialog()
+        grid = d.group_table
+        matrix = [[f"ENGINX{800000+i}"] + [str(383279+i+j*100) for j in range(8)] for i in range(100)]
+        clipboard = self.app.clipboard()
+        clipboard.setText("\r\n".join("\t".join(row) for row in matrix) + "\r\n")
+        QTest.keyClick(grid, Qt.Key_V, Qt.ControlModifier)
+        self.assertEqual((grid.rowCount(), grid.status), (100, 9))
+        self.assertEqual(grid.horizontalHeaderItem(9).text(), "Status")
+        self.assertEqual(grid.rows(), {i: tuple(row) for i, row in enumerate(matrix)})
+        self.assertIn("800 source entries", d.summary.text())
+        self.assertFalse(grid.item(99, 9).flags() & Qt.ItemIsEditable)
+        grid.setCurrentCell(99, 7)
+        grid.paste("1\t\t3\n4\t5\n")
+        self.assertEqual(grid.rows()[99], (*matrix[-1][:7], "1", "", "3"))
+        self.assertEqual(grid.rows()[100], ("",)*7 + ("4", "5"))
+        self.assertEqual(grid.status, 10)
+        grid.setCurrentCell(99, 10)
+        grid.paste("ignored")
+        self.assertEqual(grid.value(99, 10), "Needs validation")
+        QTest.keyClick(grid, Qt.Key_A, Qt.ControlModifier)
+        QTest.keyClick(grid, Qt.Key_C, Qt.ControlModifier)
+        self.assertNotIn("Needs validation", clipboard.text())
+        self.assertEqual(clipboard.text().splitlines()[0].split("\t")[:9], matrix[0])
+        QTest.keyClick(grid, Qt.Key_Delete)
+        self.assertFalse(grid.rows())
+        self.assertFalse(d.validate_button.isEnabled())
+        grid.selectAll()
+        grid.change(grid.remove_columns)
+        self.assertEqual(grid.status, 3)
+        grid.selectAll()
+        grid.change(grid.remove_rows)
+        self.assertEqual(grid.rowCount(), 1)
+        self.assertEqual(grid.horizontalHeaderItem(0).text(), "Output file name")
+
+    def test_validation_aliases_names_and_compatibility(self):
+        d = self.dialog()
+        grid = d.group_table
+        self.paths[0].rename(self.folder / "ENGINX00383279.nxs")
+        grid.paste("out\t383279\tENGINX00383279.nxs\nOUT.nxs\t383279\tmissing\n../bad\t../bad\t383279")
+        d.validate()
+        self._wait(d)
+        self.assertFalse(d.save_button.isEnabled())
+        for row, col, term in [(0, 0, "Duplicate"), (1, 0, "Duplicate"), (0, 2, "Duplicate"),
+                               (1, 2, "missing"), (2, 0, "folder"), (2, 1, "folder")]:
+            self.assertIn(term, grid.item(row, col).toolTip())
+        grid.change(grid.clearContents)
+        grid.paste("out\t383279\tENGINX000002\nsecond\t383279\tENGINX000007")
+        with h5py.File(self.paths[1], "r+") as f:
+            f["raw_data_1/detector_1/time_of_flight"][0] -= 1
+        with patch("diffraction.nexus_sum_plan.inspect_source", wraps=inspect_source) as check:
+            d.validate()
+            self._wait(d)
+            self.assertEqual(check.call_count, 3)
+        self.assertIn("time_of_flight", grid.item(0, 2).toolTip())
+        self.assertEqual(grid.value(1, grid.status), "Ready")
+        self.assertFalse(d.save_button.isEnabled())
+
+    def test_invalidation_and_existing_output(self):
+        d = self.dialog()
+        grid = d.group_table
+        grid.paste("ENGINX800001\tENGINX000001\tENGINX000002")
+        d.validate()
+        grid.item(0, 2).setText("missing")
+        self._wait(d)
+        self.assertFalse(d.save_button.isEnabled())
+        self.assertEqual(grid.value(0, grid.status), "Needs validation")
+        grid.item(0, 2).setText("ENGINX000002")
+        d.validate()
+        self._wait(d)
+        self.assertTrue(d.save_button.isEnabled())
+        d.folder_edit.clear()
+        self.assertFalse(d.save_button.isEnabled())
+        d.folder_edit.setText(str(self.folder))
         self.output.write_bytes(b"existing")
-        dialog._update_save()
-        self.assertFalse(dialog.save_button.isEnabled())
-        self.assertIn("Output already exists", dialog.validation_message.text())
-        self.assertNotIn("Checking", dialog.message.text())
-        dialog.close()
+        d.validate()
+        self._wait(d)
+        self.assertFalse(d.save_button.isEnabled())
+        self.assertIn("Output already exists", d.message.text())
 
     def test_manual_groups_save_and_partial_failure(self):
-        dialog = NexusSumDialog()
-        self.assertEqual(dialog.group_table.columnCount(), 4)
-        self.assertEqual(dialog.file_table.columnCount(), 2)
+        dialog = self.dialog()
+        grid = dialog.group_table
         self.assertFalse(dialog.findChildren(QCheckBox))
-        self.assertEqual(dialog.height(), 600)
         dialog.show()
         self.app.processEvents()
         self.assertLessEqual(dialog.height(), 600)
-        initial_heights = (dialog.group_table.height(), dialog.file_table.height())
-        self.assertTrue(all(height >= 110 for height in initial_heights))
-        dialog.resize(1000, 720)
+        initial = grid.height()
+        dialog.resize(1100, 720)
         self.app.processEvents()
-        self.assertGreater(dialog.group_table.height(), initial_heights[0])
-        self.assertGreater(dialog.file_table.height(), initial_heights[1])
-        self.assertFalse(dialog.save_button.isEnabled())
-        dialog.folder_edit.setText(str(self.folder))
-        dialog.add_files(0, self.paths[:2])
+        self.assertGreater(grid.height(), initial)
+        grid.paste("ENGINX800001\tENGINX000001\t\tENGINX000007\n"
+                   "ENGINX800002.nxs\tENGINX000001.nxs\tENGINX000002\tENGINX000007")
+        dialog.validate()
         self._wait(dialog)
-        self.assertTrue(dialog.save_button.isEnabled(), dialog.validation_message.text())
-        dialog.duplicate_group()
-        dialog.group_table.item(1, 0).setText("ENGINX800002.nxs")
-        self.assertTrue(dialog.save_button.isEnabled())
-        real_sum = sum_nexus_runs
+        self.assertTrue(dialog.save_button.isEnabled(), dialog.message.text())
 
         def fail_second(paths, output, progress):
             if output.name.endswith("2.nxs"):
                 raise ValueError("simulated failure")
-            return real_sum(paths, output, progress)
+            return sum_nexus_runs(paths, output, progress)
 
         with patch("diffraction.nexus_sum_dialog.sum_nexus_runs", side_effect=fail_second):
             dialog.save_groups()
-            self.assertFalse(dialog.group_table.isEnabled())
+            self.assertFalse(grid.isEnabled())
             dialog.reject()
             self._wait(dialog)
-        self.assertEqual(dialog.groups[0].status, "Saved")
-        self.assertIn("simulated failure", dialog.groups[1].status)
+        self.assertEqual(grid.value(0, grid.status), "Saved")
+        self.assertIn("simulated failure", grid.value(1, grid.status))
         self.assertEqual(dialog.saved_paths, [self.output])
-        self.assertTrue(self.output.exists())
-        self.assertFalse((self.folder / "ENGINX800002.nxs").exists())
-        dialog.close()
+        first = self.output.read_bytes()
+        grid.item(1, 0).setText("retry")
+        dialog.validate()
+        self._wait(dialog)
+        self.assertTrue(dialog.save_button.isEnabled(), dialog.message.text())
+        dialog.save_groups()
+        self._wait(dialog)
+        self.assertEqual(self.output.read_bytes(), first)
+        self.assertEqual(dialog.saved_paths, [self.output, self.folder / "retry.nxs"])
+        for path, expected_charge, count, scale in zip(dialog.saved_paths, [40, 60], [2, 3], [4, 6]):
+            run = read_enginx_histogram_nexus(path)
+            self.assertEqual(run.proton_charge_uah, expected_charge)
+            with h5py.File(path) as f, h5py.File(self.paths[0]) as src:
+                key = "raw_data_1/detector_1/counts"
+                np.testing.assert_array_equal(f[key][:], src[key][:] * scale)
+                meta = json.loads(f["raw_data_1/simset_summation"][()])
+                self.assertEqual(len(meta["sources"]), count)

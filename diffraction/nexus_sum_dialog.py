@@ -1,24 +1,130 @@
-"""Manual groups for raw NeXus summation."""
+"""Spreadsheet entry for manual NeXus summation."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import csv
+from io import StringIO
 from pathlib import Path
 
-from PyQt5.QtCore import QThread, pyqtSignal
+from PyQt5 import sip
+from PyQt5.QtCore import Qt, QThread, pyqtSignal
+from PyQt5.QtGui import QColor, QKeySequence
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QDialog, QFileDialog, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QPushButton,
-    QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QApplication, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
+    QLineEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
-from .nexus_sum import inspect_source, sum_nexus_runs, validate_groups
+from .nexus_sum import sum_nexus_runs
+from .nexus_sum_plan import validate_rows
 
 
-@dataclass
-class SumGroup:
-    name: str
-    paths: list[Path] = field(default_factory=list)
-    status: str = "Add files"
+class RunGrid(QTableWidget):
+    edited = pyqtSignal()
+
+    def __init__(self):
+        super().__init__(7, 6)
+        self.verticalHeader().setDefaultSectionSize(27)
+        self.horizontalHeader().setDefaultSectionSize(145)
+        self.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        self.setColumnWidth(0, 180)
+        self._headers()
+        self.setCurrentCell(0, 0)
+        self.itemChanged.connect(lambda _: self.edited.emit())
+
+    @property
+    def status(self):
+        return self.columnCount() - 1
+
+    def _headers(self):
+        self.setHorizontalHeaderLabels(
+            ["Output file name"] + [f"Dataset {i}" for i in range(1, self.status)] + ["Status"])
+        self.setColumnWidth(self.status, 185)
+        for i in range(self.rowCount()):
+            item = QTableWidgetItem()
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            self.setItem(i, self.status, item)
+
+    def value(self, row, col):
+        item = self.item(row, col)
+        return item.text().strip() if item else ""
+
+    def rows(self):
+        result = {}
+        for row in range(self.rowCount()):
+            values = tuple(self.value(row, col) for col in range(self.status))
+            if any(values):
+                result[row] = values[:max(i for i, value in enumerate(values) if value) + 1]
+        return result
+
+    def change(self, operation):
+        previous = self.blockSignals(True)
+        try:
+            operation()
+            self._headers()
+        finally:
+            self.blockSignals(previous)
+        self.edited.emit()
+
+    def add_column(self):
+        self.insertColumn(self.status)
+
+    def remove_columns(self):
+        for col in sorted({i.column() for i in self.selectedIndexes()}, reverse=True):
+            if 0 < col < self.status and self.status > 3:
+                self.removeColumn(col)
+
+    def remove_rows(self):
+        for row in sorted({i.row() for i in self.selectedIndexes()}, reverse=True):
+            self.removeRow(row)
+        if not self.rowCount():
+            self.setRowCount(1)
+
+    def paste(self, text):
+        start = max(0, self.currentColumn())
+        row = max(0, self.currentRow())
+        if start == self.status or not text:
+            return
+        lines = list(csv.reader(StringIO(text, newline=""), delimiter="\t"))
+        if not lines:
+            return
+
+        def insert():
+            self.setRowCount(max(self.rowCount(), row + len(lines)))
+            while self.status < start + max(map(len, lines)):
+                self.add_column()
+            for offset, fields in enumerate(lines):
+                for col, value in enumerate(fields or [""], start):
+                    self.setItem(row + offset, col, QTableWidgetItem(value.strip()))
+
+        self.change(insert)
+
+    def copy(self):
+        cells = {(i.row(), i.column()) for i in self.selectedIndexes() if i.column() < self.status}
+        if not cells:
+            return
+        rows, cols = zip(*cells)
+        output = StringIO()
+        writer = csv.writer(output, delimiter="\t")
+        for row in range(min(rows), max(rows) + 1):
+            writer.writerow([self.value(row, col) if (row, col) in cells else ""
+                             for col in range(min(cols), max(cols) + 1)])
+        QApplication.clipboard().setText(output.getvalue())
+
+    def delete_cells(self):
+        for i in self.selectedIndexes():
+            if i.column() < self.status:
+                self.takeItem(i.row(), i.column())
+
+    def keyPressEvent(self, event):
+        if event.matches(QKeySequence.Paste):
+            self.paste(QApplication.clipboard().text())
+        elif event.matches(QKeySequence.Copy):
+            self.copy()
+        elif event.matches(QKeySequence.SelectAll):
+            self.selectAll()
+        elif event.key() == Qt.Key_Delete:
+            self.change(self.delete_cells)
+        else:
+            super().keyPressEvent(event)
 
 
 class _Task(QThread):
@@ -41,298 +147,191 @@ class NexusSumDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Sum NeXus Runs")
-        self.resize(1000, 600)
-        self.groups: list[SumGroup] = []
-        self.sources = {}
-        self.source_errors = {}
+        self.resize(1030, 520)
         self._task = None
         self.saved_paths: list[Path] = []
+        self._saved = set()
+        self._checked = {}
+        self._revision = 0
+        self._errors = []
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(5)
-        layout.addWidget(QLabel("Create a group for each set of repeated measurements."))
-        folder = QHBoxLayout()
-        folder.addWidget(QLabel("Output folder"))
+        self.source_edit = QLineEdit()
         self.folder_edit = QLineEdit()
-        self.folder_edit.textChanged.connect(self._update_save)
-        folder.addWidget(self.folder_edit, 1)
-        browse = QPushButton("Browse…")
-        browse.clicked.connect(self._browse_folder)
-        folder.addWidget(browse)
-        layout.addLayout(folder)
-        layout.addWidget(QLabel("All combined .nxs files will be saved in this folder."))
-        self.group_table = QTableWidget(0, 4)
-        self.group_table.setHorizontalHeaderLabels(["Output file name", "NeXus files", "Total charge (µAh)", "Status"])
-        self.group_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.group_table.verticalHeader().setDefaultSectionSize(26)
-        self.group_table.setMinimumHeight(110)
-        self.group_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.group_table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.group_table.itemSelectionChanged.connect(self._show_files)
-        self.group_table.itemChanged.connect(self._name_changed)
-        layout.addWidget(self.group_table, 2)
-        buttons = QHBoxLayout()
-        self.mutation_buttons = [browse]
-        for label, callback in (("Add group", self.add_group), ("Remove group", self.remove_group), ("Duplicate group", self.duplicate_group)):
+        self.controls = [self.source_edit, self.folder_edit]
+        for label, edit in (("Source folder", self.source_edit), ("Output folder", self.folder_edit)):
+            line = QHBoxLayout()
+            title = QLabel(label)
+            title.setMinimumWidth(105)
+            line.addWidget(title)
+            line.addWidget(edit, 1)
+            browse = QPushButton("Browse…")
+            browse.clicked.connect(lambda _, e=edit: self.browse(e))
+            edit.textChanged.connect(self.invalidate)
+            line.addWidget(browse)
+            self.controls.append(browse)
+            layout.addLayout(line)
+        layout.addWidget(QLabel("Paste from Excel (Ctrl+V) without headers. Enter file names without .nxs "
+                                "or numeric source runs. Each row creates one summed file."))
+        table = self.group_table = RunGrid()
+        table.edited.connect(self.invalidate)
+        self.controls.append(table)
+        toolbar = QHBoxLayout()
+        for label, action in (
+            ("Add row", lambda: table.insertRow(table.rowCount())),
+            ("Remove rows", table.remove_rows), ("Add column", table.add_column),
+            ("Remove columns", table.remove_columns), ("Clear table", table.clearContents),
+        ):
             button = QPushButton(label)
-            button.clicked.connect(callback)
-            buttons.addWidget(button)
-            self.mutation_buttons.append(button)
-        buttons.addStretch()
-        layout.addLayout(buttons)
-        self.files_title = QLabel("Files in selected group")
-        layout.addWidget(self.files_title)
-        self.file_table = QTableWidget(0, 2)
-        self.file_table.setHorizontalHeaderLabels(["File", "Charge (µAh)"])
-        self.file_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.file_table.verticalHeader().setDefaultSectionSize(26)
-        self.file_table.setMinimumHeight(110)
-        self.file_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.file_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        layout.addWidget(self.file_table, 2)
-        files_buttons = QHBoxLayout()
-        for label, callback in (("Add files…", self.choose_files), ("Remove file", self.remove_files)):
-            button = QPushButton(label)
-            button.clicked.connect(callback)
-            files_buttons.addWidget(button)
-            self.mutation_buttons.append(button)
-        files_buttons.addStretch()
-        layout.addLayout(files_buttons)
-        note = QLabel("Raw counts and proton charges are summed.\nOutputs retain detector data and geometry; monitor data and experimental logs are omitted.")
-        note.setWordWrap(True)
-        layout.addWidget(note)
+            button.clicked.connect(lambda _, op=action: table.change(op))
+            toolbar.addWidget(button)
+            self.controls.append(button)
+        toolbar.addStretch()
+        layout.addLayout(toolbar)
+        layout.addWidget(table, 1)
         self.message = QLabel()
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
-        self.validation_message = QLabel()
-        self.validation_message.setWordWrap(True)
-        layout.addWidget(self.validation_message)
         footer = QHBoxLayout()
         self.summary = QLabel()
         footer.addWidget(self.summary, 1)
-        self.cancel_button = QPushButton("Close")
-        self.cancel_button.clicked.connect(self.reject)
-        footer.addWidget(self.cancel_button)
+        self.validate_button = QPushButton("Validate")
+        self.validate_button.clicked.connect(self.validate)
+        self.close_button = QPushButton("Close")
+        self.close_button.clicked.connect(self.reject)
+        self.controls.extend([self.validate_button, self.close_button])
         self.save_button = QPushButton("Sum and save")
         self.save_button.clicked.connect(self.save_groups)
-        footer.addWidget(self.save_button)
+        for button in (self.validate_button, self.close_button, self.save_button):
+            footer.addWidget(button)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
         layout.addLayout(footer)
-        self.add_group()
+        self.invalidate()
 
-    def _next_name(self):
-        names = {g.name.casefold() for g in self.groups}
-        number = 800001
-        while f"ENGINX{number}.nxs".casefold() in names:
-            number += 1
-        return f"ENGINX{number}.nxs"
-
-    def add_group(self):
-        self.groups.append(SumGroup(self._next_name()))
-        self._refresh(len(self.groups) - 1)
-
-    def remove_group(self):
-        row = self.group_table.currentRow()
-        if row >= 0:
-            self.groups.pop(row)
-            self._refresh(min(row, len(self.groups) - 1))
-
-    def duplicate_group(self):
-        row = self.group_table.currentRow()
-        if row >= 0:
-            self.groups.append(SumGroup(self._next_name(), list(self.groups[row].paths), "Ready to check"))
-            self._refresh(len(self.groups) - 1)
-
-    def _browse_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Output folder", self.folder_edit.text())
+    def browse(self, edit):
+        folder = QFileDialog.getExistingDirectory(self, "Select folder", edit.text())
         if folder:
-            self.folder_edit.setText(folder)
+            edit.setText(folder)
 
-    def _name_changed(self, item):
-        if item.column() == 0:
-            self.groups[item.row()].name = item.text()
-            self._show_files()
-            self._update_save()
+    def _snapshot(self):
+        return self.source_edit.text().strip(), self.folder_edit.text().strip(), self.group_table.rows()
 
-    def _refresh(self, selected=None):
-        from PyQt5.QtCore import Qt
-        row = self.group_table.currentRow() if selected is None else selected
-        self.group_table.blockSignals(True)
-        self.group_table.setRowCount(len(self.groups))
-        for index, group in enumerate(self.groups):
-            charge = sum(sum(self.sources[p].charges) for p in group.paths if p in self.sources)
-            for col, value in enumerate((group.name, f"{len(group.paths)} files", f"{charge:.4g}", group.status)):
-                item = QTableWidgetItem(value)
-                if col:
-                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                self.group_table.setItem(index, col, item)
-            choose = QPushButton(f"{len(group.paths)} files · Choose…")
-            choose.clicked.connect(lambda _checked=False, group_row=index: self._choose_group_files(group_row))
-            self.group_table.setCellWidget(index, 1, choose)
-        self.group_table.blockSignals(False)
-        if row >= 0:
-            self.group_table.selectRow(row)
-        self._show_files()
-        self._update_save()
+    def invalidate(self):
+        self._revision += 1
+        self._checked = {}
+        self.message.setText("Validate the table before saving.")
+        self._render()
 
-    def _show_files(self):
-        row = self.group_table.currentRow()
-        group = self.groups[row] if 0 <= row < len(self.groups) else None
-        self.files_title.setText(f"Files in {group.name}" if group else "Files in selected group")
-        self.file_table.setRowCount(len(group.paths) if group else 0)
-        if group:
-            for index, path in enumerate(group.paths):
-                item = QTableWidgetItem(path.name)
-                item.setToolTip(str(path))
-                self.file_table.setItem(index, 0, item)
-                charge = f"{sum(self.sources[path].charges):.4g}" if path in self.sources else self.source_errors.get(path, "Checking…")
-                self.file_table.setItem(index, 1, QTableWidgetItem(charge))
-
-    def choose_files(self):
-        row = self.group_table.currentRow()
-        if row < 0:
-            return
-        paths, _ = QFileDialog.getOpenFileNames(self, "Add NeXus files", "", "NeXus files (*.nxs)")
-        if paths:
-            self.add_files(row, [Path(p).resolve() for p in paths])
-
-    def _choose_group_files(self, row):
-        self.group_table.selectRow(row)
-        self.choose_files()
-
-    def add_files(self, row, paths):
-        group = self.groups[row]
-        known = {str(p).casefold() for p in group.paths}
-        for path in paths:
-            if str(path).casefold() not in known:
-                group.paths.append(path)
-                known.add(str(path).casefold())
-        group.status = "Checking files"
-        self._refresh(row)
-
-        def inspect(notify):
-            results = {}
-            for position, path in enumerate(group.paths, start=1):
-                notify(f"Checking {position}/{len(group.paths)}: {path.name}")
-                try:
-                    results[path] = (inspect_source(path), None)
-                except Exception as exc:
-                    results[path] = (None, str(exc))
-            return results
-
-        def finished(results):
-            for path, (source, error) in results.items():
-                if source:
-                    self.sources[path] = source
-                    self.source_errors.pop(path, None)
-                else:
-                    self.sources.pop(path, None)
-                    self.source_errors[path] = error
-            errors = [(p, self.source_errors[p]) for p in group.paths if p in self.source_errors]
-            group.status = "Invalid file" if errors else "Files checked"
-            self._refresh(row)
-            if errors:
-                self.message.setText("\n".join(f"{p.name}: {error}" for p, error in errors))
-            else:
-                self.message.setText(f"Checked {len(results)} files. File inspection complete.")
-
-        self._run(inspect, finished)
-
-    def remove_files(self):
-        row = self.group_table.currentRow()
-        if row >= 0:
-            group = self.groups[row]
-            for index in sorted({i.row() for i in self.file_table.selectedIndexes()}, reverse=True):
-                group.paths.pop(index)
-            group.status = "Ready to check" if len(group.paths) >= 2 else "Add files"
-            self._refresh(row)
-
-    def _update_save(self):
-        if not hasattr(self, "save_button"):
-            return
-        error = ""
+    def _render(self):
+        src, out, rows = self._snapshot()
+        table = self.group_table
+        pending = ready = 0
+        previous = table.blockSignals(True)
         try:
-            validate_groups(self.folder_edit.text(), [(g.name, g.paths) for g in self.groups])
-            for group in self.groups:
-                for path in group.paths:
-                    if path in self.source_errors:
-                        raise ValueError(f"{path.name}: {self.source_errors[path]}")
-                    if path not in self.sources:
-                        raise ValueError(f"{path.name}: file has not been checked.")
-        except (ValueError, OSError) as exc:
-            error = str(exc)
-        self.save_button.setEnabled(not error and self._task is None)
-        self.save_button.setToolTip(error or "")
-        reason = error or "Ready to sum and save."
-        self.validation_message.setText("Checking files or saving…" if self._task is not None else reason)
-        self.summary.setText(f"{len(self.groups)} groups • {sum(len(g.paths) for g in self.groups)} file entries • {len(self.groups)} output files")
+            for item in self._errors:
+                if not sip.isdeleted(item):
+                    item.setData(Qt.BackgroundRole, None)
+                    item.setToolTip("")
+            self._errors.clear()
+            for row in range(table.rowCount()):
+                status = table.item(row, table.status)
+                state = ""
+                if row in rows:
+                    if (src, out, rows[row]) in self._saved:
+                        state = "Saved"
+                    else:
+                        pending += 1
+                        state = "Needs validation"
+                        plan = self._checked.get(row)
+                        if plan and plan.errors:
+                            state = " • ".join(dict.fromkeys(plan.errors.values()))
+                            for col, error in plan.errors.items():
+                                cell = table.item(row, col)
+                                if cell is None:
+                                    cell = QTableWidgetItem()
+                                    table.setItem(row, col, cell)
+                                cell.setBackground(QColor("#ffdede"))
+                                cell.setToolTip(error)
+                                self._errors.append(cell)
+                        elif plan:
+                            state = "Ready"
+                            ready += 1
+                status.setText(state)
+                status.setToolTip(state)
+                status.setForeground(QColor("#16703c" if state in ("Ready", "Saved") else "#333333"))
+        finally:
+            table.blockSignals(previous)
+        entries = sum(sum(bool(v) for v in row[1:]) for row in rows.values())
+        self.summary.setText(f"{len(rows)} summations • {entries} source entries • {ready} ready")
+        self.save_button.setEnabled(self._task is None and pending > 0 and pending == ready)
+        self.validate_button.setEnabled(self._task is None and pending > 0)
 
-    def _run(self, operation, callback):
-        self._task = _Task(operation, self)
-        self._task.progress.connect(self.message.setText)
-
-        def finished():
-            task = self._task
-            self._task = None
-            for widget in [*self.mutation_buttons, self.group_table, self.folder_edit, self.cancel_button]:
-                widget.setEnabled(True)
-            task.deleteLater()
-            value, error = task.outcome
-            try:
-                if error:
-                    self.message.setText(error)
-                else:
-                    callback(value)
-            except Exception as exc:
-                self.message.setText(f"Could not update the dialog: {exc}")
-            finally:
-                self._update_save()
-
-        self._task.finished.connect(finished)
-        for widget in [*self.mutation_buttons, self.group_table, self.folder_edit, self.cancel_button, self.save_button]:
-            widget.setEnabled(False)
-        self._update_save()
-        self._task.start()
+    def validate(self):
+        src, out, rows = self._snapshot()
+        pending = {i: cells for i, cells in rows.items() if (src, out, cells) not in self._saved}
+        self._checked = {}
+        self._run(lambda notify: validate_rows(src, out, pending, notify), "Validating…")
 
     def save_groups(self):
         if not self.save_button.isEnabled():
             return
-        folder = Path(self.folder_edit.text()).resolve()
-        groups = [(g.name, list(g.paths)) for g in self.groups]
-        try:
-            validate_groups(folder, groups)
-        except (ValueError, OSError) as exc:
-            self.message.setText(str(exc))
-            self._update_save()
-            return
+        plans = self._checked.copy()
 
         def save(notify):
-            results = []
-            for name, paths in groups:
+            for row, plan in plans.items():
                 try:
-                    path = sum_nexus_runs(paths, folder / name, notify)
-                    results.append((path, None))
+                    sum_nexus_runs(plan.paths, plan.destination,
+                                   lambda msg: notify(f"Row {row + 1}: {msg}"))
                 except Exception as exc:
-                    results.append((folder / name, str(exc)))
-            return results
+                    plan.errors[0] = f"Save failed: {exc}"
+            return plans
 
-        def finished(results):
-            lines = []
-            for group, (path, error) in zip(self.groups, results):
-                group.status = f"Failed: {error}" if error else "Saved"
-                if not error:
-                    self.saved_paths.append(path)
-                lines.append(f"{path.name}: {error or 'Saved'}")
-            self._refresh()
-            self.message.setText("\n".join(lines))
+        self._run(save, "Saving…", saving=True)
 
-        self._run(save, finished)
+    def _run(self, operation, message, saving=False):
+        if self._task is not None:
+            return
+        revision = self._revision
+        src, out, rows = self._snapshot()
+        task = self._task = _Task(operation, self)
+        self.message.setText(message)
+        for widget in [*self.controls, self.save_button]:
+            widget.setEnabled(False)
+
+        def progress(text):
+            if self._task is task and self._revision == revision:
+                self.message.setText(text)
+
+        def finished():
+            self._task = None
+            for widget in self.controls:
+                widget.setEnabled(True)
+            result, error = task.outcome
+            task.deleteLater()
+            if saving and result:
+                for row, plan in result.items():
+                    if not plan.errors:
+                        self.saved_paths.append(plan.destination)
+                        self._saved.add((src, out, rows[row]))
+            if self._revision == revision:
+                self._checked = result or {}
+                errors = [f"Row {i+1}: {next(iter(plan.errors.values()))}"
+                          for i, plan in self._checked.items() if plan.errors]
+                if errors:
+                    error = f"{len(errors)} row(s) need attention. {errors[0]}"
+                self.message.setText(error or ("Summation complete." if saving else "Validation complete. Ready to sum and save."))
+            self._render()
+
+        task.progress.connect(progress)
+        task.finished.connect(finished)
+        task.start()
 
     def reject(self):
         if self._task is None:
             super().reject()
 
     def closeEvent(self, event):
-        if self._task is not None:
-            event.ignore()
-        else:
+        if self._task is None:
             super().closeEvent(event)
+        else:
+            event.ignore()
