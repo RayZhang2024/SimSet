@@ -142,14 +142,39 @@ def validate_groups(folder: str | Path, groups: Sequence[tuple[str, Sequence[Pat
     return outputs
 
 
-def _same_dataset(left, right, field: str) -> None:
-    if field not in right:
-        raise ValueError(f"Missing compatible field: {field}")
-    a, b = left[field], right[field]
-    if (a.shape != b.shape or not np.array_equal(a[...], b[...])
-            or set(a.attrs) != set(b.attrs)
-            or any(not np.array_equal(a.attrs[key], b.attrs[key]) for key in a.attrs)):
-        raise ValueError(f"Incompatible {field}; matching rows, geometry, units and TOF bins are required.")
+_FIELDS = ("detector_1/time_of_flight", "detector_1/spectrum_index",
+           "instrument/detector_1/distance", "instrument/detector_1/polar_angle",
+           "instrument/detector_1/azimuthal_angle")
+
+
+def compatibility_metadata(source: NexusSource) -> dict:
+    """Read only the axes and detector metadata used to compare runs."""
+    with h5py.File(source.path, "r") as handle:
+        root = handle["raw_data_1"]
+        fields = list(_FIELDS)
+        if "source_detector_distance" in root["instrument/detector_1"]:
+            fields.append("instrument/detector_1/source_detector_distance")
+        data = {field: (root[field][...], dict(root[field].attrs)) for field in fields}
+        data["detector_1/counts"] = (source.shape, {"units": root["detector_1/counts"].attrs.get("units", "counts")})
+        return data
+
+
+def check_compatible(first: dict, other: dict) -> None:
+    if first.keys() != other.keys():
+        raise ValueError("Incompatible detector geometry fields.")
+    for field, (values, attrs) in first.items():
+        candidate, other_attrs = other[field]
+        if (not np.array_equal(values, candidate) or attrs.keys() != other_attrs.keys()
+                or any(not np.array_equal(attrs[key], other_attrs[key]) for key in attrs)):
+            detail = "periods or detector shape/units" if field == "detector_1/counts" else field
+            raise ValueError(f"Incompatible {detail}; matching rows, geometry, units and TOF bins are required.")
+
+
+def combined_charges(sources: Sequence[NexusSource]) -> np.ndarray:
+    charges = np.sum([source.charges for source in sources], axis=0, dtype=float)
+    if not np.all(np.isfinite(charges)) or not np.isfinite(charges.sum()):
+        raise ValueError("Total proton charge overflowed.")
+    return charges
 
 
 def _publish(temporary: Path, destination: Path) -> None:
@@ -173,24 +198,12 @@ def sum_nexus_runs(paths: Sequence[Path], destination: Path,
         notify(f"Checking {path.name}")
         sources.append(inspect_source(path))
     first = sources[0]
-    fields = ("detector_1/time_of_flight", "detector_1/spectrum_index",
-              "instrument/detector_1/distance", "instrument/detector_1/polar_angle",
-              "instrument/detector_1/azimuthal_angle")
-    charges = np.zeros(first.shape[0], dtype=float)
+    reference_metadata = compatibility_metadata(first)
+    for source in sources[1:]:
+        check_compatible(reference_metadata, compatibility_metadata(source))
+    charges = combined_charges(sources)
     with h5py.File(first.path, "r") as reference:
         base = reference["raw_data_1"]
-        for source in sources:
-            if source.shape != first.shape:
-                raise ValueError(f"{source.path.name}: incompatible periods or detector shape.")
-            with h5py.File(source.path, "r") as handle:
-                other = handle["raw_data_1"]
-                for field in fields:
-                    _same_dataset(base, other, field)
-                if base["detector_1/counts"].attrs.get("units", "counts") != other["detector_1/counts"].attrs.get("units", "counts"):
-                    raise ValueError("Incompatible detector count units.")
-            charges += np.asarray(source.charges)
-        if not np.all(np.isfinite(charges)) or not np.isfinite(charges.sum()):
-            raise ValueError("Total proton charge overflowed.")
         fd, temporary_name = tempfile.mkstemp(prefix=".simset-sum-", suffix=".tmp", dir=destination.parent)
         os.close(fd)
         temporary = Path(temporary_name)
@@ -200,7 +213,7 @@ def sum_nexus_runs(paths: Sequence[Path], destination: Path,
                 root.attrs["NX_class"] = "NXentry"
                 for group in ("detector_1", "instrument/detector_1", "periods"):
                     root.require_group(group)
-                for field in fields:
+                for field in _FIELDS:
                     base.copy(field, root[field.rsplit("/", 1)[0]], name=field.rsplit("/", 1)[1])
                 if "source_detector_distance" in base["instrument/detector_1"]:
                     base.copy("instrument/detector_1/source_detector_distance", root["instrument/detector_1"])
