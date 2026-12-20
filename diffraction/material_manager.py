@@ -100,9 +100,20 @@ class MaterialManager(QDialog):
         return RepositoryConfig(**self.library.config())
 
     def refresh(self):
+        previous_kind, previous_record, previous_name = self.selected()
         self.rows = [('Built-in', None, name) for name in self.window.material_builtin_names()]
-        for kind, records in [('Shared', self.library.shared.values()), ('Local', self.library.personal.values())]:
-            self.rows += [(kind, r, r.profile.name) for r in records]
+        # A personal working copy and its shared base are one material identity.
+        # Display the shared record when content and revision match, otherwise
+        # display the local working copy and expose the base through Compare.
+        identifiers = dict.fromkeys([*self.library.shared, *self.library.personal])
+        for identifier in identifiers:
+            shared = self.library.shared.get(identifier)
+            local = self.library.personal.get(identifier)
+            identical = (shared is not None and local is not None and
+                         shared.revision == local.revision and
+                         shared.profile.to_dict() == local.profile.to_dict())
+            kind, record = ('Shared', shared) if shared is not None and (local is None or identical) else ('Local', local)
+            self.rows.append((kind, record, record.profile.name))
         self.table.setRowCount(len(self.rows))
         name_ids = {}
         for _, record, name in self.rows:
@@ -129,6 +140,11 @@ class MaterialManager(QDialog):
             self.destination.setText('Shared repository: ' + (config.repository or 'Not configured') + ' / ' + config.branch)
         except Exception:
             self.destination.setText('Repository configuration is invalid. Open Repository settings.')
+        for row, (kind, record, name) in enumerate(self.rows):
+            same = (record is not None and previous_record is not None and record.id == previous_record.id)
+            if same or (record is None and previous_record is None and name == previous_name and kind == previous_kind):
+                self.table.selectRow(row)
+                break
         self.selection_changed()
 
     def selected(self):
@@ -351,4 +367,5 @@ class MaterialManager(QDialog):
             event.ignore()
         else:
             super().closeEvent(event)
+
 

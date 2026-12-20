@@ -164,7 +164,15 @@ class MaterialManagerTests(unittest.TestCase):
         self.addCleanup(manager.close);self.select(manager,'Local');prompts=[]
         def authorise(dialog):prompts.append(True);dialog.token.setText('test-credential');return QDialog.Accepted
         with patch.object(AuthorisePublishing,'exec_',authorise),patch.object(QMessageBox,'question',return_value=QMessageBox.Yes):
-            manager.publish();self.wait(manager);self.select(manager,'Local');manager.publish();self.wait(manager)
+            manager.publish();self.wait(manager)
+            matching=[r for k,r,n in manager.rows if r is not None and r.id==self.record.id]
+            self.assertEqual(len(matching),1)
+            self.assertEqual(manager.selected()[0],'Shared')
+            edited=self.library.save_local(profile(exposure=20),published)
+            self.window._refresh_material_profiles()
+            manager.refresh();self.select(manager,'Local')
+            client.publish.return_value=replace(edited,revision=2,base_sha='b'*40)
+            manager.publish();self.wait(manager)
         self.assertEqual(len(prompts),1)
         credentials.set.assert_called_once_with('science/materials','test-credential')
         self.assertIn('Published successfully',manager.message.text())
@@ -208,12 +216,31 @@ class MaterialManagerTests(unittest.TestCase):
         confirm.assert_called_once()
         self.assertIn(self.record.id,self.library.personal)
         shared=replace(self.record,revision=1,base_sha='a'*40)
-        self.library.install_shared([shared]);manager.refresh();self.select(manager,'Shared')
+        self.library.install_shared([shared]);self.library.save_local(shared.profile,shared)
+        manager.refresh();self.select(manager,'Shared')
         self.assertFalse(manager.buttons['Delete'].isEnabled())
-        self.select(manager,'Local')
+        self.library.save_local(profile(exposure=20),shared);manager.refresh();self.select(manager,'Local')
         with patch.object(QMessageBox,'question',return_value=QMessageBox.Yes):manager.buttons['Delete'].click()
         self.assertNotIn(self.record.id,self.library.personal)
         self.assertIn(self.record.id,self.library.shared)
+
+    def test_one_row_per_identity_retains_local_changes_and_name_conflicts(self):
+        shared=replace(self.record,revision=1,base_sha='a'*40)
+        self.library.install_shared([shared]);self.library.save_local(shared.profile,shared)
+        manager=MaterialManager(self.window,credentials=Mock(),client_factory=Mock())
+        self.addCleanup(manager.close);self.select(manager,'Shared')
+        self.assertEqual(len([r for k,r,n in manager.rows if r and r.id==shared.id]),1)
+        self.library.save_local(profile(exposure=20),shared)
+        manager.refresh();self.assertEqual(manager.selected()[0],'Local')
+        row=manager.table.currentRow()
+        self.assertEqual(manager.table.item(row,3).text(),'Local changes')
+        self.assertEqual(len([r for k,r,n in manager.rows if r and r.id==shared.id]),1)
+        other=replace(shared,id='00000000-0000-0000-0000-000000000001')
+        self.library.install_shared([shared,other]);manager.refresh()
+        matching=[(i,r) for i,(k,r,n) in enumerate(manager.rows) if r and n=='Alloy']
+        self.assertEqual(len(matching),2)
+        self.assertTrue(all('Name conflict' in manager.table.item(i,3).text() for i,r in matching))
+        self.assertEqual(manager.selected()[1].id,self.record.id)
 
     def test_database_edit_preserves_selected_planning_snapshot_and_results(self):
         self.window.clear_prediction_generated_values=Mock()
@@ -266,4 +293,5 @@ class MaterialManagerTests(unittest.TestCase):
         self.assertEqual(self.window.custom_acquisition_profiles[newer].observations[0].exposure_uamp,20)
 
 if __name__=='__main__':unittest.main()
+
 

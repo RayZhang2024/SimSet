@@ -7,7 +7,10 @@ snapshots remain in the Plan workflow.
 its Bank 1/Bank 2 measurements, fitting controls and plots. **Save Material** in
 that editor saves locally and works offline without publishing credentials.
 
-A shared original stays visible when a personal modification exists. **Delete** removes the personal copy and reveals the cached approved record. The
+Each material ID appears once. Identical local and shared copies show one shared row.
+A personal modification appears in that row with its local-change or conflict status.
+**Compare / resolve** shows the shared original. **Delete** removes only the personal
+copy and restores the shared row. The
 planning dropdown disambiguates different IDs with the same name using an ID
 suffix. Conflicts are also marked in the manager.
 
@@ -103,4 +106,5 @@ material was published, and no real token was used. The actual repository/token
 permissions and Windows Credential Manager persistence require a controlled
 administrator acceptance test. Linux supports local operations and session-only
 publishing; remembered credentials intentionally have no Linux storage fallback.
+
 
