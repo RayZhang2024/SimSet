@@ -11,3 +11,6 @@ tifffile
 scipy
 matplotlib
 h5py
+
+# Windows Credential Manager for optional material publishing authorisation.
+keyring>=25,<26

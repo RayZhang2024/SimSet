@@ -1,0 +1,101 @@
+# Local and shared acquisition materials
+
+Open **Manage Materials** from the experiment planning menu. The table shows
+built-in, shared, local and project snapshot records, their revisions and status.
+**Add** and **Edit / save locally** open the existing calibration editor, including
+its Bank 1/Bank 2 measurements, fitting controls and plots. **Save Material** in
+that editor saves locally and works offline without publishing credentials.
+
+A shared original stays visible when a personal modification exists. **Discard
+local** removes the personal copy and reveals the cached approved record. The
+planning dropdown disambiguates different IDs with the same name using an ID
+suffix. Conflicts are also marked in the manager.
+
+## Storage and projects
+
+Personal records remain in `%LOCALAPPDATA%/SimSetup/acquisition_materials.json`.
+Shared records use `shared_materials.json`, and repository settings use
+`material_repository.json`. No token is stored in these files.
+
+Version 1/2 name-keyed files migrate on explicit local save to version 3 with
+stable IDs. They are not rewritten at startup. Legacy IDs are derived from
+names consistently; newly created records receive UUIDs. Renaming an existing
+record keeps its ID. Unsupported schema versions or malformed profiles are
+reported without overwriting their files.
+
+Projects save the selected profile snapshots, IDs, revisions and display names.
+Opening a project overlays its records in memory without changing either
+persistent library. Saving an unrelated material cannot persist project snapshots
+into the personal file. A shared update pins all currently active profiles so
+old planning results keep their original inputs. **Use selected in project**
+explicitly adopts a revision and clears generated predictions for recalculation.
+A project snapshot can be deliberately edited and saved as a local material.
+
+## Repository setup
+
+A dedicated material repository has not yet been selected. No destination is
+configured by default and development has not created or published a live
+material database. Configure `owner/name` and an existing branch under
+**Repository settings**. The SimSet application repository is rejected as a
+publishing destination. Public repositories support anonymous downloads.
+Private-repository downloads are not supported by this first implementation.
+
+The shared cache is scoped to the configured repository and branch. Switching
+asks to clear the old shared cache, while preserving personal and project data.
+Local modifications retain their original base SHA and cannot silently overwrite
+a record from a different repository. Copying a previously shared material into
+an empty different repository requires an explicit new material identity.
+
+Each shared record is stored as `materials/<uuid>.json`, containing record schema
+version 1, ID, integer revision, publication timestamp and the full existing
+acquisition profile (schema version 2). One Contents API write publishes one
+selected record; unrelated materials are untouched. The first publication can
+create the `materials` directory. **Update library** pins the branch to one
+commit before listing and reading files to avoid mixed revisions. Malformed
+profiles abort the update and preserve the old cache. A listing with 1,000 entries
+is rejected rather than partly downloaded.
+
+## Authorisation and publishing
+
+The owner generates the agreed shared GitHub personal access token, restricted
+to the dedicated material repository with the contents permissions needed for
+publishing. Trusted scientists enter this same token in SimSet. GitHub enforces
+repository permissions and branch rules. Publication is attributed to the token
+owner, without reliable attribution to individual administrators.
+
+1. Edit and save a material locally, then select its local row.
+2. Choose **Publish**. On first use enter the masked **Publishing token**.
+3. Optionally choose **Remember on this computer**.
+4. Review the selected material and destination confirmation and publish.
+
+Remembered credentials use Windows Credential Manager through keyring's Windows
+backend. Storage is scoped to the Windows user and repository. Another Windows
+login or computer needs the token again. There is no plaintext fallback.
+If the backend is unavailable, turn off Remember to use session-only
+authorisation. **Forget saved token** clears both session and stored credentials.
+Expired/revoked tokens require replacement. Error messages point to this recovery
+action. Ordinary local editing and anonymous downloads do not need a token.
+
+Tokens never appear in project archives, material JSON, settings or exported
+numeric files. HTTP redirects are blocked. Request headers and arbitrary HTTP
+exception content are not displayed or logged.
+
+Before publication, the remote record is compared with the saved base SHA. The
+update includes GitHub's expected SHA, so concurrent edits cannot overwrite each
+other silently. A conflict does not trigger an automatic write retry. Choose
+**Update library**, then select the local record and **Compare / resolve**.
+The comparison shows both complete versions. **Keep local changes on this
+shared base** explicitly updates the local base to the displayed shared version.
+Publishing must be requested again and will still detect another concurrent
+change. **Discard local** reverts to the cached approved record instead.
+
+## Verification boundaries
+
+Tests use mocked GitHub transport and a mock credential backend. They cover
+migration, record validation, SHA conflicts, permissions failures, network
+failures, separate libraries, project round trips, token prompts and reuse,
+cancellation and masked errors. No real material repository was created, no live
+material was published, and no real token was used. The actual repository/token
+permissions and Windows Credential Manager persistence require a controlled
+administrator acceptance test. Linux supports local operations and session-only
+publishing; remembered credentials intentionally have no Linux storage fallback.

@@ -4962,7 +4962,7 @@ class MainWindow(QMainWindow):
     def _populate_placement_setting_menu(self, menu) -> None:
         self._add_tab_menu_action(menu, "Open Settings", self.open_settings_tab)
         self._add_tab_menu_action(menu, "Instrument Setup", self.open_instrument_setup_dialog)
-        self._add_tab_menu_action(menu, "Manage Materials", self.open_material_acquisition_calibration_dialog)
+        self._add_tab_menu_action(menu, "Manage Materials", self.open_material_manager)
         self._add_tab_menu_action(menu, "Acquisition Estimation", self.open_acquisition_estimation_dialog)
 
     def _populate_placement_view_menu(self, menu) -> None:
@@ -5719,18 +5719,56 @@ class MainWindow(QMainWindow):
         return base_path / "SimSetup" / "acquisition_materials.json"
 
     def load_material_acquisition_library(self) -> None:
-        try:
-            self.custom_acquisition_profiles = load_material_acquisition_profiles(
-                self.material_acquisition_library_path()
-            )
-        except Exception:
-            self.custom_acquisition_profiles = {}
+        from diffraction.material_library import MaterialLibrary
+        self.material_library = MaterialLibrary(self.material_acquisition_library_path())
+        self.project_material_records = []
+        self.project_material_names = {}
+        self._refresh_material_profiles()
+
+    def _refresh_material_profiles(self) -> None:
+        self.custom_acquisition_profiles, self.material_origins = self.material_library.active(
+            self.project_material_records, self.project_material_names)
 
     def save_material_acquisition_library(self) -> None:
-        save_material_acquisition_profiles(
-            self.material_acquisition_library_path(),
-            list(self.custom_acquisition_profiles.values()),
-        )
+        # Only explicit local edits persist. Shared and project profiles are separate.
+        self.material_library.write_personal()
+
+    def save_local_material(self, profile, previous_name=None, origin=None):
+        from dataclasses import replace
+        from diffraction.material_library import MaterialRecord, LibraryError, checked_profile
+        checked_profile(profile.to_dict())
+        origin = origin or self.material_origins.get(previous_name)
+        if origin is None:
+            origin = next((r for r in self.material_library.personal.values() if r.profile.name == previous_name), None)
+        if origin:
+            record = replace(origin, profile=profile)
+        else:
+            import uuid
+            record = replace(MaterialRecord.local(profile), id=str(uuid.uuid4()))
+        if any(r.id != record.id and r.profile.name.casefold() == profile.name.casefold()
+               for r in self.material_library.personal.values()):
+            raise LibraryError("A different local material already uses this name.")
+        old = self.material_library.personal.copy()
+        self.material_library.personal[record.id] = record
+        try:
+            self.save_material_acquisition_library()
+        except Exception:
+            self.material_library.personal = old
+            raise
+        self.project_material_records = [r for r in self.project_material_records
+                                         if r.id != record.id and r.profile.name != previous_name]
+        self._refresh_material_profiles()
+        self.refresh_count_time_material_items(profile.name)
+        if hasattr(self, 'prediction_table'):
+            self.clear_prediction_generated_values()
+        return record
+
+    def material_builtin_names(self):
+        return list(RIETVELD_COUNT_TIME_LAWS)
+
+    def open_material_manager(self):
+        from diffraction.material_manager import MaterialManager
+        MaterialManager(self).exec_()
 
     def refresh_count_time_material_items(self, selected_material: Optional[str] = None) -> None:
         names = list(RIETVELD_COUNT_TIME_LAWS.keys()) + sorted(self.custom_acquisition_profiles)
@@ -5745,7 +5783,7 @@ class MainWindow(QMainWindow):
                 combo.setCurrentText(selected)
             combo.blockSignals(previous_state)
 
-    def open_material_acquisition_calibration_dialog(self) -> None:
+    def open_material_acquisition_calibration_dialog(self, initial_record=None) -> None:
         dialog = QDialog(self)
         dialog.setWindowTitle("Manage Material Acquisition Calibrations")
         dialog.setModal(True)
@@ -5778,8 +5816,9 @@ class MainWindow(QMainWindow):
         content_splitter.setStretchFactor(1, 1)
         content_splitter.setSizes([640, 540])
 
-        current_name = self.count_time_material.currentText()
-        current_profile = self.custom_acquisition_profiles.get(current_name)
+        current_name = initial_record.profile.name if initial_record else self.count_time_material.currentText()
+        current_profile = initial_record.profile if initial_record else self.custom_acquisition_profiles.get(current_name)
+        editor_origin = {"value": initial_record or self.material_origins.get(current_name)}
         loaded_custom_name: dict[str, Optional[str]] = {
             "value": current_profile.name if current_profile is not None else None
         }
@@ -5987,11 +6026,8 @@ class MainWindow(QMainWindow):
                 previous_name = loaded_custom_name["value"]
                 if profile.name in self.custom_acquisition_profiles and profile.name != previous_name:
                     raise ValueError("A calibrated material with this name already exists. Select it to edit it.")
-                if previous_name is not None and previous_name != profile.name:
-                    del self.custom_acquisition_profiles[previous_name]
-                self.custom_acquisition_profiles[profile.name] = profile
-                self.save_material_acquisition_library()
-                self.refresh_count_time_material_items(profile.name)
+                record = self.save_local_material(profile, previous_name, editor_origin["value"])
+                editor_origin["value"] = record
                 populate_profile_selector("custom", profile.name)
                 load_selected_profile()
                 self.statusBar().showMessage(f"Saved acquisition calibration for {profile.name}.", 5000)
@@ -6091,9 +6127,15 @@ class MainWindow(QMainWindow):
                 return
             set_calibration_editable(True)
             if kind == "custom":
-                profile = self.custom_acquisition_profiles[str(name)]
+                profile = (initial_record.profile if initial_record and name == initial_record.profile.name
+                           and editor_origin["value"] is initial_record else self.custom_acquisition_profiles[str(name)])
+                editor_origin["value"] = (initial_record if initial_record and profile is initial_record.profile
+                                           else self.material_origins.get(str(name)))
                 loaded_custom_name["value"] = profile.name
-                delete_button.setEnabled(True)
+                selected_origin = editor_origin["value"]
+                delete_button.setEnabled(selected_origin is not None and
+                    selected_origin.id in self.material_library.personal and
+                    self.material_library.personal[selected_origin.id] == selected_origin)
                 material_edit.setText(profile.name)
                 metric_edit.setText(profile.uncertainty_metric)
                 bank_combo.setCurrentText(profile.bank_scope if profile.bank_scope in ("Bank 1", "Bank 2") else "Both banks independently")
@@ -6108,6 +6150,7 @@ class MainWindow(QMainWindow):
                 plot_profile_fit(profile)
                 return
             loaded_custom_name["value"] = None
+            editor_origin["value"] = None
             delete_button.setEnabled(False)
             add_row()
             status.setPlainText(
@@ -6129,8 +6172,12 @@ class MainWindow(QMainWindow):
             )
             if response != QMessageBox.Yes:
                 return
-            del self.custom_acquisition_profiles[name]
-            self.save_material_acquisition_library()
+            origin = self.material_origins.get(name)
+            if origin is None or origin.id not in self.material_library.personal:
+                self.show_error("Delete material", "Only local materials can be deleted. Use Material Manager to discard a local modification.")
+                return
+            self.material_library.discard_local(origin.id)
+            self._refresh_material_profiles()
             selected_name = self.count_time_material.currentText()
             if selected_name == name:
                 selected_name = next(iter(RIETVELD_COUNT_TIME_LAWS))
@@ -6151,6 +6198,8 @@ class MainWindow(QMainWindow):
         bank_combo.currentTextChanged.connect(lambda _text: sync_bank_scope())
         profile_selector.currentIndexChanged.connect(lambda _index: load_selected_profile())
         delete_button.clicked.connect(delete_profile)
+        if initial_record is not None and current_name not in self.custom_acquisition_profiles:
+            self.custom_acquisition_profiles[current_name] = initial_record.profile
         if current_name in self.custom_acquisition_profiles:
             populate_profile_selector("custom", current_name)
         elif current_name in RIETVELD_COUNT_TIME_LAWS:
@@ -8112,6 +8161,7 @@ class MainWindow(QMainWindow):
         }
 
     def build_project_payload(self) -> dict:
+        from diffraction.material_library import MaterialRecord
         return {
             "version": PROJECT_ARCHIVE_VERSION,
             "mesh": (
@@ -8154,6 +8204,10 @@ class MainWindow(QMainWindow):
                 "path_sampling_step_deg": self.path_sampling_step(),
                 "time_estimate_divisor": self.time_estimate_divisor.value(),
             },
+            "material_records": [
+                dict((self.material_origins.get(name) or MaterialRecord.local(profile)).to_dict(), selection_name=name)
+                for name, profile in sorted(self.custom_acquisition_profiles.items())
+            ],
             "acquisition_profiles": [
                 profile.to_dict()
                 for profile in sorted(self.custom_acquisition_profiles.values(), key=lambda item: item.name.casefold())
@@ -8354,10 +8408,15 @@ class MainWindow(QMainWindow):
             )
         self.sync_manual_rotation_spin_boxes_from_matrix()
 
-        for profile_payload in payload.get("acquisition_profiles", []):
-            profile = MaterialAcquisitionProfile.from_dict(profile_payload)
-            if profile.name not in RIETVELD_COUNT_TIME_LAWS:
-                self.custom_acquisition_profiles[profile.name] = profile
+        from diffraction.material_library import MaterialRecord
+        if "material_records" in payload:
+            self.project_material_records = [MaterialRecord.from_dict(item) for item in payload["material_records"]]
+        else:
+            self.project_material_records = [MaterialRecord.local(MaterialAcquisitionProfile.from_dict(item))
+                                             for item in payload.get("acquisition_profiles", [])]
+        self.project_material_names = {item['id']: item.get('selection_name', item['profile']['name'])
+                                       for item in payload.get('material_records', [])}
+        self._refresh_material_profiles()
         self.refresh_count_time_material_items()
 
         combo_states = [
