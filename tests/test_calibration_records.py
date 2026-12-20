@@ -109,10 +109,17 @@ class CalibrationRecordGuiTests(unittest.TestCase):
             table=dialog.findChild(QTableWidget,'calibrationMeasurements')
             self.assertEqual(table.columnCount(),6)
             self.assertGreaterEqual(table.minimumHeight(),210)
+            from PyQt5.QtWidgets import QScrollArea
+            scroll=dialog.findChild(QScrollArea,'materialCalibrationScroll')
+            self.assertIsNotNone(scroll)
+            self.assertTrue(scroll.widgetResizable())
             self.assertLess(sum(table.columnWidth(i) for i in range(6)),600)
             from PyQt5.QtWidgets import QHBoxLayout
             buttons=[next(b for b in dialog.findChildren(QPushButton) if b.text()==label)
                      for label in ('Add Measurement','Remove Selected','Fit Calibration','Save Material','Close')]
+            dialog.resize(780,600);dialog.show();self.app.processEvents()
+            self.assertGreater(scroll.verticalScrollBar().maximum(),0)
+            self.assertLessEqual(table.geometry().bottom(),buttons[0].geometry().top())
             self.assertTrue(any(all(layout.indexOf(button)>=0 for button in buttons)
                                 for layout in dialog.findChildren(QHBoxLayout)))
             keys=('slit_distance_mm','chopper_frequency_hz','jaw_1_size_mm','jaw_2_size_mm')
