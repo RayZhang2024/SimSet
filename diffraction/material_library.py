@@ -270,7 +270,7 @@ class GitHubMaterials:
                 return None
         self.transport = transport or build_opener(NoRedirect()).open
 
-    def request(self, path, *, token=None, payload=None, missing=False, ref=None, commit=False):
+    def request(self, path, *, token=None, payload=None, missing=False, ref=None, commit=False, method=None):
         url = 'https://api.github.com/repos/' + self.config.repository + ('/commits/' if commit else '/contents/') + path
         if payload is None and not commit:
             url += '?ref=' + quote(ref or self.config.branch, safe='')
@@ -279,7 +279,7 @@ class GitHubMaterials:
             headers['Authorization'] = 'Bearer ' + token
         try:
             request = Request(url, headers=headers, data=None if payload is None else json.dumps(payload).encode(),
-                              method='GET' if payload is None else 'PUT')
+                              method=method or ('GET' if payload is None else 'PUT'))
             with self.transport(request, timeout=20) as response:
                 if response.geturl().split('/')[2] != 'api.github.com':
                     raise LibraryError('Unexpected publishing response host.')
@@ -358,3 +358,13 @@ class GitHubMaterials:
         except (KeyError, TypeError, ValueError):
             raise LibraryError('Publication response was incomplete. Update library to verify before retrying.') from None
 
+
+
+    def delete(self, record, token):
+        remote = self.get_record(record.id, token)
+        if remote is None or remote.base_sha != record.base_sha:
+            raise PublishConflict('The shared material changed or was already deleted. Update database before deleting.')
+        payload = {'message': f'Delete material {remote.profile.name}', 'branch': self.config.branch,
+                   'sha': remote.base_sha}
+        self.request('materials/' + remote.id + '.json', token=token, payload=payload, method='DELETE')
+        return remote

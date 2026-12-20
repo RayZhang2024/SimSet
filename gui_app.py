@@ -1282,13 +1282,14 @@ def compute_incoming_beam_path_to_point(
     return path_length
 
 
-def enginx_rietveld_count_time_minutes(path_length_mm: float, gauge_volume_mm3: float, material: str) -> float:
-    if material not in RIETVELD_COUNT_TIME_LAWS:
+def enginx_rietveld_count_time_minutes(path_length_mm: float, gauge_volume_mm3: float, material: str, *, reference_laws=None) -> float:
+    laws = RIETVELD_COUNT_TIME_LAWS if reference_laws is None else reference_laws
+    if material not in laws:
         raise KeyError(f"Unsupported ENGIN-X count-time material: {material}")
     if gauge_volume_mm3 <= 0.0:
         raise ValueError("Gauge volume must be positive.")
 
-    count_times = RIETVELD_COUNT_TIME_LAWS[material]
+    count_times = laws[material]
     reference_paths = COUNT_TIME_REFERENCE_PATHS_MM
     mu = float(np.log(count_times[3] / count_times[2]) / (reference_paths[3] - reference_paths[2]))
     reference_time = float(count_times[2])
@@ -5594,7 +5595,7 @@ class MainWindow(QMainWindow):
         self.collimator.addItems(["0.5", "1", "2", "3", "4"])
         self.collimator.setCurrentText("4")
         self.count_time_material = NoWheelComboBox()
-        self.count_time_material.addItems(list(RIETVELD_COUNT_TIME_LAWS.keys()) + sorted(self.custom_acquisition_profiles))
+        self.count_time_material.addItems(sorted(self.custom_acquisition_profiles))
         self.target_uncertainty = make_spin_box(100.0, 0.001, 1_000_000_000.0, step=10.0)
         self.target_uncertainty.setDecimals(0)
         self.target_uncertainty.setSuffix(" µε")
@@ -5723,6 +5724,7 @@ class MainWindow(QMainWindow):
         self.material_library = MaterialLibrary(self.material_acquisition_library_path())
         self.project_material_records = []
         self.project_material_names = {}
+        self.legacy_project_material_laws = {}
         self._refresh_material_profiles()
 
     def _refresh_material_profiles(self) -> None:
@@ -5774,15 +5776,12 @@ class MainWindow(QMainWindow):
             self.clear_prediction_generated_values()
         return record
 
-    def material_builtin_names(self):
-        return list(RIETVELD_COUNT_TIME_LAWS)
-
     def open_material_manager(self):
         from diffraction.material_manager import MaterialManager
         MaterialManager(self).exec_()
 
     def refresh_count_time_material_items(self, selected_material: Optional[str] = None) -> None:
-        names = list(RIETVELD_COUNT_TIME_LAWS.keys()) + sorted(self.custom_acquisition_profiles)
+        names = sorted(set(self.legacy_project_material_laws) | set(self.custom_acquisition_profiles))
         selected = selected_material or self.count_time_material.currentText()
         for combo in (self.count_time_material, self.count_time_material_proxy):
             if combo is None:
@@ -6034,8 +6033,6 @@ class MainWindow(QMainWindow):
         def save_profile() -> None:
             try:
                 profile = build_profile_from_table()
-                if profile.name in RIETVELD_COUNT_TIME_LAWS:
-                    raise ValueError("Choose a new name; built-in reference materials cannot be overwritten.")
                 previous_name = loaded_custom_name["value"]
                 if profile.name in self.custom_acquisition_profiles and profile.name != previous_name:
                     raise ValueError("A calibrated material with this name already exists. Select it to edit it.")
@@ -6068,10 +6065,9 @@ class MainWindow(QMainWindow):
         fit_button.clicked.connect(fit_preview)
         save_button = QPushButton("Save Material")
         save_button.clicked.connect(save_profile)
-        delete_button = QPushButton("Delete Material")
         close_button = QPushButton("Close")
         close_button.clicked.connect(dialog.reject)
-        for button in (fit_button, save_button, delete_button, close_button):
+        for button in (fit_button, save_button, close_button):
             action_row.addWidget(button)
         action_row.addStretch(1)
         left_layout.addLayout(action_row)
@@ -6095,8 +6091,6 @@ class MainWindow(QMainWindow):
             previous_state = profile_selector.blockSignals(True)
             profile_selector.clear()
             profile_selector.addItem("New calibrated material...", ("new", None))
-            for name in RIETVELD_COUNT_TIME_LAWS:
-                profile_selector.addItem(f"{name} (built-in reference)", ("builtin", name))
             for name in sorted(self.custom_acquisition_profiles):
                 profile_selector.addItem(f"{name} (calibrated)", ("custom", name))
             target = (selected_kind, selected_name)
@@ -6109,35 +6103,6 @@ class MainWindow(QMainWindow):
         def load_selected_profile() -> None:
             kind, name = profile_selector.currentData() or ("new", None)
             clear_calibration_inputs()
-            if kind == "builtin":
-                loaded_custom_name["value"] = None
-                set_calibration_editable(False)
-                delete_button.setEnabled(False)
-                material_edit.setText(str(name))
-                metric_edit.setText("Reference exposure law; uncertainty not recorded")
-                exposure_unit_edit.setText("Reference exposure")
-                count_times = RIETVELD_COUNT_TIME_LAWS[str(name)]
-                for path_length, exposure in zip(COUNT_TIME_REFERENCE_PATHS_MM, count_times):
-                    row = table.rowCount()
-                    table.insertRow(row)
-                    for column, value in enumerate(
-                        (f"Reference {path_length:g} mm", 64.0, path_length, exposure, "")
-                    ):
-                        item = QTableWidgetItem(str(value))
-                        item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                        table.setItem(row, column, item)
-                mu = float(
-                    np.log(count_times[3] / count_times[2])
-                    / (COUNT_TIME_REFERENCE_PATHS_MM[3] - COUNT_TIME_REFERENCE_PATHS_MM[2])
-                )
-                status.setPlainText(
-                    f"Built-in reference material (view only)\nEffective mu: {mu:.8g} mm^-1, derived from "
-                    "the 40 mm and 50 mm reference exposures at 64 mm3 gauge volume.\n"
-                    "No fitting-uncertainty calibration records exist for this material. Create a calibrated "
-                    "material to predict against a target uncertainty."
-                )
-                clear_fit_plot("No uncertainty calibration plot for built-in reference material")
-                return
             set_calibration_editable(True)
             if kind == "custom":
                 profile = (editor_origin["value"].profile if database_only and editor_origin["value"] is not None
@@ -6148,10 +6113,6 @@ class MainWindow(QMainWindow):
                     editor_origin["value"] = (initial_record if initial_record and profile is initial_record.profile
                                                else self.material_origins.get(str(name)))
                 loaded_custom_name["value"] = profile.name
-                selected_origin = editor_origin["value"]
-                delete_button.setEnabled(selected_origin is not None and
-                    selected_origin.id in self.material_library.personal and
-                    self.material_library.personal[selected_origin.id] == selected_origin)
                 material_edit.setText(profile.name)
                 metric_edit.setText(profile.uncertainty_metric)
                 bank_combo.setCurrentText(profile.bank_scope if profile.bank_scope in ("Bank 1", "Bank 2") else "Both banks independently")
@@ -6167,42 +6128,12 @@ class MainWindow(QMainWindow):
                 return
             loaded_custom_name["value"] = None
             editor_origin["value"] = None
-            delete_button.setEnabled(False)
             add_row()
             status.setPlainText(
                 "Assign a bank to each run. Each bank needs its own measurements. A single path only predicts that path unless "
                 "effective mu is supplied; two or more distinct path lengths fit mu."
             )
             clear_fit_plot("Enter calibration observations, then select Fit Calibration")
-
-        def delete_profile() -> None:
-            name = loaded_custom_name["value"]
-            if name is None:
-                return
-            response = QMessageBox.question(
-                dialog,
-                "Delete material calibration",
-                f"Delete the calibrated material '{name}'?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if response != QMessageBox.Yes:
-                return
-            origin = self.material_origins.get(name)
-            if origin is None or origin.id not in self.material_library.personal:
-                self.show_error("Delete material", "Only local materials can be deleted. Use Material Manager to discard a local modification.")
-                return
-            if database_only:
-                self.pin_planning_materials()
-            self.material_library.discard_local(origin.id)
-            self._refresh_material_profiles()
-            selected_name = planning_selection if database_only else self.count_time_material.currentText()
-            if selected_name == name and not database_only:
-                selected_name = next(iter(RIETVELD_COUNT_TIME_LAWS))
-            self.refresh_count_time_material_items(selected_name)
-            populate_profile_selector()
-            load_selected_profile()
-            self.statusBar().showMessage(f"Deleted acquisition calibration for {name}.", 5000)
 
         def sync_bank_scope():
             scope = bank_combo.currentText()
@@ -6215,13 +6146,10 @@ class MainWindow(QMainWindow):
 
         bank_combo.currentTextChanged.connect(lambda _text: sync_bank_scope())
         profile_selector.currentIndexChanged.connect(lambda _index: load_selected_profile())
-        delete_button.clicked.connect(delete_profile)
         if initial_record is not None and current_name not in self.custom_acquisition_profiles:
             self.custom_acquisition_profiles[current_name] = initial_record.profile
         if current_name in self.custom_acquisition_profiles:
             populate_profile_selector("custom", current_name)
-        elif current_name in RIETVELD_COUNT_TIME_LAWS:
-            populate_profile_selector("builtin", current_name)
         else:
             populate_profile_selector()
         load_selected_profile()
@@ -8222,6 +8150,7 @@ class MainWindow(QMainWindow):
                 "path_sampling_step_deg": self.path_sampling_step(),
                 "time_estimate_divisor": self.time_estimate_divisor.value(),
             },
+            "legacy_reference_materials": self.legacy_project_material_laws,
             "material_records": [
                 dict((self.material_origins.get(name) or MaterialRecord.local(profile)).to_dict(), selection_name=name)
                 for name, profile in sorted(self.custom_acquisition_profiles.items())
@@ -8434,7 +8363,26 @@ class MainWindow(QMainWindow):
                                              for item in payload.get("acquisition_profiles", [])]
         self.project_material_names = {material_record_key(MaterialRecord.from_dict(item)): item.get('selection_name', item['profile']['name'])
                                        for item in payload.get('material_records', [])}
+        # Old projects may carry only the name of a historical reference law.
+        # Restore that project's law without exposing built-ins in new projects.
+        saved_laws = payload.get("legacy_reference_materials", {})
+        if not isinstance(saved_laws, dict):
+            raise ValueError("Invalid legacy reference material data.")
+        self.legacy_project_material_laws = {}
+        for name, values in saved_laws.items():
+            numbers = np.asarray(values, dtype=float)
+            if numbers.shape != COUNT_TIME_REFERENCE_PATHS_MM.shape or np.any(~np.isfinite(numbers)) or np.any(numbers <= 0):
+                raise ValueError("Invalid legacy reference exposure law.")
+            self.legacy_project_material_laws[str(name)] = numbers.tolist()
+        legacy_name = setup.get("count_time_material")
+        if ("legacy_reference_materials" not in payload and legacy_name in RIETVELD_COUNT_TIME_LAWS
+                and legacy_name not in {r.profile.name for r in self.project_material_records}):
+            self.legacy_project_material_laws[legacy_name] = list(RIETVELD_COUNT_TIME_LAWS[legacy_name])
         self._refresh_material_profiles()
+        if legacy_name in self.legacy_project_material_laws and legacy_name in self.custom_acquisition_profiles:
+            legacy_choice = str(legacy_name) + " [Legacy reference]"
+            self.legacy_project_material_laws[legacy_choice] = self.legacy_project_material_laws.pop(legacy_name)
+            setup["count_time_material"] = legacy_choice
         self.refresh_count_time_material_items()
 
         combo_states = [
@@ -8963,6 +8911,8 @@ class MainWindow(QMainWindow):
             )
             count_time_material = self.count_time_material.currentText()
             custom_profile = self.custom_acquisition_profiles.get(count_time_material)
+            if custom_profile is None and count_time_material not in self.legacy_project_material_laws:
+                raise ValueError("Select a calibrated material in Plan. Add or download materials through Manage Materials.")
             target_uncertainty = self.target_uncertainty.value()
             available_banks = custom_profile.available_banks if custom_profile is not None else (1, 2)
             target = self.path_optimisation_target_combo.currentData()
@@ -9009,7 +8959,7 @@ class MainWindow(QMainWindow):
                     else:
                         reused_paths += 1
                     if custom_profile is None:
-                        uamp_values = tuple(enginx_rietveld_count_time_minutes(path, gauge_volume_mm3, count_time_material)
+                        uamp_values = tuple(enginx_rietveld_count_time_minutes(path, gauge_volume_mm3, count_time_material, reference_laws=self.legacy_project_material_laws)
                                             for path in path_values)
                         uamp_errors = ("", "")
                     else:
@@ -11023,4 +10973,5 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 

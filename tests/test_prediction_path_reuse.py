@@ -5,7 +5,7 @@ from unittest.mock import Mock,patch
 import numpy as np
 import pyvista as pv
 from PyQt5.QtWidgets import QApplication
-from gui_app import MainWindow
+from gui_app import RIETVELD_COUNT_TIME_LAWS,MainWindow
 
 class PredictionPathReuseTests(unittest.TestCase):
     @classmethod
@@ -15,6 +15,9 @@ class PredictionPathReuseTests(unittest.TestCase):
         w.model_mesh=pv.Cube().triangulate()
         w.current_model_to_stage_transform=lambda:(np.eye(3),np.zeros(3),'manual')
         w.custom_acquisition_profiles={};w.show_error=Mock();self.calls=[]
+        # Exercise planning for a legacy project explicitly; new projects no longer have defaults.
+        self.w.legacy_project_material_laws={'Al':RIETVELD_COUNT_TIME_LAWS['Al'].tolist()}
+        self.w.refresh_count_time_material_items('Al')
         def paths(stage,omega):
             self.calls.append((tuple(stage),omega))
             yield
@@ -23,7 +26,7 @@ class PredictionPathReuseTests(unittest.TestCase):
         w._iter_diffraction_bank_states_for_pose=paths
         w.pose_omega.setValue(-45)
         w.populate_table_rows(w.prediction_table,[(f'G{i}',str(i),'0','0',*(['']*8)) for i in range(2)],w.prediction_table.read_only_columns)
-        self.exposures=patch('gui_app.enginx_rietveld_count_time_minutes',side_effect=lambda path,*_:path)
+        self.exposures=patch('gui_app.enginx_rietveld_count_time_minutes',side_effect=lambda path,*_,**kwargs:path)
         self.exposures.start()
     def tearDown(self):self.exposures.stop();self.w.close()
     def finish(self):

@@ -1,16 +1,20 @@
 # Local and shared acquisition materials
 
 Open **Manage Materials** from the experiment planning menu. The table shows
-built-in, shared and local database records, their revisions and status. Project
+shared and local database records, their revisions and status. New projects have
+no built-in reference materials. Project
 snapshots remain in the Plan workflow.
 **Add** and **Edit** open the existing calibration editor, including
 its Bank 1/Bank 2 measurements, fitting controls and plots. **Save Material** in
-that editor saves locally and works offline without publishing credentials.
+that editor saves locally and works offline without publishing credentials. The calibration editor has no Delete Material action;
+delete records from the Material Manager.
 
 Each material ID appears once. Identical local and shared copies show one shared row.
 A personal modification appears in that row with its local-change or conflict status.
-**Compare / resolve** shows the shared original. **Delete** removes only the personal
-copy and restores the shared row. The
+**Compare / resolve** shows the shared original. **Delete** on a Local row removes
+only the personal copy and restores its shared row if one exists. **Delete** on a
+Shared row requests confirmation and administrator authorisation, then removes
+that selected record from GitHub. Saved project snapshots are retained. The
 planning dropdown disambiguates different IDs with the same name using an ID
 suffix. Conflicts are also marked in the manager.
 
@@ -66,7 +70,8 @@ is rejected rather than partly downloaded.
 
 The owner generates the agreed shared GitHub personal access token, restricted
 to the dedicated material repository with the contents permissions needed for
-publishing. Trusted scientists enter this same token in SimSet. GitHub enforces
+publishing and deleting material files. Trusted scientists enter this same token
+in SimSet. GitHub enforces
 repository permissions and branch rules. Publication is attributed to the token
 owner, without reliable attribution to individual administrators.
 
@@ -94,7 +99,7 @@ other silently. A conflict does not trigger an automatic write retry. Choose
 The comparison shows both complete versions. **Keep local changes on this
 shared base** explicitly updates the local base to the displayed shared version.
 Publishing must be requested again and will still detect another concurrent
-change. **Delete** reverts to the cached approved record instead.
+change. **Delete** on a Local row reverts to the cached approved record instead.
 
 ## Verification boundaries
 
@@ -108,3 +113,23 @@ administrator acceptance test. Linux supports local operations and session-only
 publishing; remembered credentials intentionally have no Linux storage fallback.
 
 
+
+
+## Shared deletion and historical projects
+
+Deleting a Shared row uses the same administrator token and credential store as
+publishing. SimSet confirms the material and destination before authentication.
+The API refetches the remote record, checks its expected SHA and issues a DELETE
+with that SHA. A stale record, concurrent edit, rejected authorisation or network
+failure leaves the local cache and project inputs intact. A successful deletion
+removes the shared cache entry and any identical local mirror, while preserving
+modified personal copies and all saved/current project snapshots. Other users
+receive the removal through Update database.
+
+Built-in reference entries are removed from the manager, editor and new Plan
+selections. Historical numerical law code remains solely to reopen old projects
+that recorded only a reference material name. A loaded legacy project restores
+only that project's selected law. Subsequent saves embed its numerical values,
+so later changes to application constants do not change the saved project. If a
+new calibrated database material shares that name, the legacy law is offered as
+`Name [Legacy reference]`. No built-in entries are added to new projects.

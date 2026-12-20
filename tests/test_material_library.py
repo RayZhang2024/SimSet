@@ -6,10 +6,11 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import zipfile
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox, QTableWidget, QPushButton
+from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox, QTableWidget, QPushButton, QComboBox
 from diffraction.acquisition import AcquisitionObservation, fit_material_acquisition_profile
 from diffraction.material_library import (MaterialRecord, MaterialLibrary, LibraryError,
     PublishConflict, RepositoryConfig, GitHubMaterials, CredentialStore, atomic_json, checked_profile)
@@ -118,6 +119,25 @@ class MaterialLibraryTests(unittest.TestCase):
             with self.assertRaises(LibraryError) as caught:store.set('science/materials','test-credential')
         self.assertNotIn('test-credential',str(caught.exception));self.assertFalse(self.path.exists())
 
+    def test_shared_delete_uses_sha_and_rejects_conflicts_or_auth_failures(self):
+        shared=replace(self.record,revision=1,base_sha='a'*40)
+        transport=Mock(side_effect=[Response(self.remote(shared)),Response({'content':None,'commit':{'sha':'c'*40}})])
+        deleted=GitHubMaterials(self.config,transport).delete(shared,'test-credential')
+        self.assertEqual(deleted.id,shared.id)
+        request=transport.call_args.args[0]
+        self.assertEqual(request.method,'DELETE')
+        self.assertEqual(json.loads(request.data)['sha'],'a'*40)
+        self.assertNotIn('test-credential',request.data.decode())
+        for remote_sha in ['b'*40,None]:
+            first=Response(self.remote(shared,remote_sha)) if remote_sha else HTTPError('url',404,'',{},None)
+            transport=Mock(side_effect=[first])
+            with self.assertRaises(PublishConflict):GitHubMaterials(self.config,transport).delete(shared,'test-credential')
+            self.assertEqual(transport.call_count,1)
+        for error in [HTTPError('url',409,'',{},None),HTTPError('url',401,'',{},None),HTTPError('url',403,'',{},None)]:
+            transport=Mock(side_effect=[Response(self.remote(shared)),error])
+            with self.assertRaises(LibraryError):GitHubMaterials(self.config,transport).delete(shared,'test-credential')
+            self.assertEqual(transport.call_count,2)
+
     def test_cache_scope_and_saved_credential_adapter_across_instances(self):
         library=MaterialLibrary(self.path)
         atomic_json(library.config_path,self.config.to_dict());library.install_shared([replace(self.record,revision=1)])
@@ -218,7 +238,7 @@ class MaterialManagerTests(unittest.TestCase):
         shared=replace(self.record,revision=1,base_sha='a'*40)
         self.library.install_shared([shared]);self.library.save_local(shared.profile,shared)
         manager.refresh();self.select(manager,'Shared')
-        self.assertFalse(manager.buttons['Delete'].isEnabled())
+        self.assertTrue(manager.buttons['Delete'].isEnabled())
         self.library.save_local(profile(exposure=20),shared);manager.refresh();self.select(manager,'Local')
         with patch.object(QMessageBox,'question',return_value=QMessageBox.Yes):manager.buttons['Delete'].click()
         self.assertNotIn(self.record.id,self.library.personal)
@@ -268,6 +288,60 @@ class MaterialManagerTests(unittest.TestCase):
         self.assertEqual(self.window.custom_acquisition_profiles['Alloy'].observations[0].exposure_uamp,10)
         self.assertNotIn('Project snapshot',[kind for kind,_,_ in manager.rows])
 
+    def test_shared_delete_confirmation_auth_conflict_and_project_preservation(self):
+        shared=replace(self.record,revision=1,base_sha='a'*40)
+        self.library.install_shared([shared]);self.library.save_local(shared.profile,shared)
+        self.window._refresh_material_profiles();self.window.refresh_count_time_material_items('Alloy')
+        credentials=Mock();credentials.get.return_value=None
+        client=Mock();client.delete.return_value=shared
+        manager=MaterialManager(self.window,credentials=credentials,client_factory=lambda c:client)
+        self.addCleanup(manager.close);self.select(manager,'Shared')
+        with patch.object(QMessageBox,'question',return_value=QMessageBox.No):manager.discard()
+        client.delete.assert_not_called()
+        with patch.object(QMessageBox,'question',return_value=QMessageBox.Yes),patch.object(AuthorisePublishing,'exec_',return_value=QDialog.Rejected):manager.discard()
+        client.delete.assert_not_called()
+        def authorise(dialog):dialog.token.setText('test-credential');return QDialog.Accepted
+        client.delete.side_effect=PublishConflict('Update database before deleting.')
+        with patch.object(QMessageBox,'question',return_value=QMessageBox.Yes),patch.object(AuthorisePublishing,'exec_',authorise):
+            manager.discard();self.wait(manager)
+        self.assertIn(shared.id,self.library.shared);self.assertIn('Update database',manager.message.text())
+        client.delete.side_effect=None
+        self.window.clear_prediction_generated_values=Mock()
+        with patch.object(QMessageBox,'question',return_value=QMessageBox.Yes),patch.object(AuthorisePublishing,'exec_',authorise):
+            manager.discard();self.wait(manager)
+        self.assertNotIn(shared.id,self.library.shared);self.assertNotIn(shared.id,self.library.personal)
+        self.window.clear_prediction_generated_values.assert_not_called()
+        self.assertEqual(self.window.count_time_material.currentText(),'Alloy')
+        path=Path(self.temp.name)/'deleted.simsetup';self.window.save_project(path);self.window.load_project(path)
+        self.assertEqual(self.window.custom_acquisition_profiles['Alloy'].observations[0].exposure_uamp,10)
+        credentials.set.assert_called_once_with('science/materials','test-credential')
+
+    def test_no_builtins_or_editor_delete_and_legacy_project_keeps_reference_law(self):
+        from gui_app import RIETVELD_COUNT_TIME_LAWS, enginx_rietveld_count_time_minutes
+        self.assertTrue(all(self.window.count_time_material.findText(name)<0 for name in RIETVELD_COUNT_TIME_LAWS))
+        manager=MaterialManager(self.window,credentials=Mock(),client_factory=Mock())
+        self.addCleanup(manager.close)
+        self.assertNotIn('Built-in',[kind for kind,_,_ in manager.rows])
+        def inspect(dialog):
+            self.assertNotIn('Delete Material',[button.text() for button in dialog.findChildren(QPushButton)])
+            selector=next(c for c in dialog.findChildren(QComboBox) if c.count() and c.itemText(0)=='New calibrated material...')
+            self.assertFalse(any('built-in' in selector.itemText(i) for i in range(selector.count())))
+            return QDialog.Rejected
+        with patch.object(QDialog,'exec_',inspect):self.window.open_material_acquisition_calibration_dialog(database_only=True,new_material=True)
+        payload=self.window.build_project_payload();payload.pop('legacy_reference_materials');payload.pop('material_records')
+        payload['acquisition_profiles']=[];payload['setup']['count_time_material']='Ni'
+        path=Path(self.temp.name)/'legacy.simsetup'
+        with zipfile.ZipFile(path,'w') as archive:archive.writestr('project.json',json.dumps(payload))
+        self.library.save_local(profile('Ni'))
+        self.window.load_project(path)
+        legacy_choice=self.window.count_time_material.currentText()
+        self.assertEqual(legacy_choice,'Ni [Legacy reference]')
+        self.assertEqual(set(self.window.legacy_project_material_laws),{legacy_choice})
+        expected=enginx_rietveld_count_time_minutes(25,8,'Ni')
+        self.window.save_project(path)
+        with patch.dict(RIETVELD_COUNT_TIME_LAWS,{'Ni':[1,1,1,1]}):self.window.load_project(path)
+        self.assertAlmostEqual(enginx_rietveld_count_time_minutes(25,8,legacy_choice,reference_laws=self.window.legacy_project_material_laws),expected)
+
     def test_update_preserves_project_and_plan_selects_new_revision_then_resaves(self):
         shared=replace(self.record,revision=2,profile=profile(exposure=20),base_sha='b'*40)
         client=Mock();client.download.return_value=[shared]
@@ -293,5 +367,6 @@ class MaterialManagerTests(unittest.TestCase):
         self.assertEqual(self.window.custom_acquisition_profiles[newer].observations[0].exposure_uamp,20)
 
 if __name__=='__main__':unittest.main()
+
 
 

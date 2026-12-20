@@ -5,16 +5,16 @@ from PyQt5.QtCore import QThread
 from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit,
     QCheckBox, QPushButton, QLabel, QTableWidget, QTableWidgetItem, QAbstractItemView,
     QHeaderView, QDialogButtonBox, QMessageBox, QPlainTextEdit)
-from .material_library import (RepositoryConfig, GitHubMaterials, CredentialStore,
+from .material_library import (RepositoryConfig, GitHubMaterials, CredentialStore, material_record_key,
     LibraryError, PublishConflict, atomic_json)
 
 class AuthorisePublishing(QDialog):
-    def __init__(self, name, repository, parent=None):
+    def __init__(self, name, repository, parent=None, *, deleting=False):
         super().__init__(parent)
-        self.setWindowTitle('Authorise publishing')
+        self.setWindowTitle('Authorise shared deletion' if deleting else 'Authorise publishing')
         self.resize(580, 250)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(f'Publish {name} to {repository}.'))
+        layout.addWidget(QLabel(f'Delete {name} from {repository}.' if deleting else f'Publish {name} to {repository}.'))
         layout.addWidget(QLabel('Publishing token'))
         self.token = QLineEdit()
         self.token.setObjectName('publishingToken')
@@ -25,7 +25,7 @@ class AuthorisePublishing(QDialog):
         layout.addWidget(self.remember)
         layout.addWidget(QLabel('Stored in Windows Credential Manager.'))
         buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
-        self.publish = buttons.addButton('Authorise and publish', QDialogButtonBox.AcceptRole)
+        self.publish = buttons.addButton('Authorise and delete' if deleting else 'Authorise and publish', QDialogButtonBox.AcceptRole)
         self.publish.setEnabled(False)
         self.token.textChanged.connect(lambda t: self.publish.setEnabled(bool(t.strip())))
         buttons.accepted.connect(self.accept)
@@ -101,7 +101,7 @@ class MaterialManager(QDialog):
 
     def refresh(self):
         previous_kind, previous_record, previous_name = self.selected()
-        self.rows = [('Built-in', None, name) for name in self.window.material_builtin_names()]
+        self.rows = []
         # A personal working copy and its shared base are one material identity.
         # Display the shared record when content and revision match, otherwise
         # display the local working copy and expose the base through Compare.
@@ -156,7 +156,7 @@ class MaterialManager(QDialog):
         busy = self._task is not None
         self.buttons['Edit'].setEnabled(not busy and kind is not None)
         self.buttons['Publish…'].setEnabled(not busy and record is not None and kind != 'Shared')
-        self.buttons['Delete'].setEnabled(not busy and kind == 'Local')
+        self.buttons['Delete'].setEnabled(not busy and record is not None)
         self.summary.setText('' if record is None else
             f'ID {record.id} · Bank calibrations {record.profile.available_banks} · Published {record.published_at or "not yet"}')
 
@@ -173,19 +173,74 @@ class MaterialManager(QDialog):
         self.window._refresh_material_profiles()
         self.refresh()
 
+    def authorise(self, name, config, *, deleting=False):
+        token = self.tokens.get(config.repository)
+        if not token:
+            try:
+                token = self.credentials.get(config.repository)
+            except LibraryError:
+                token = None
+        if token:
+            return token, False
+        dialog = AuthorisePublishing(name, config.repository, self, deleting=deleting)
+        if dialog.exec_() != QDialog.Accepted:
+            dialog.token.clear()
+            return None
+        result = dialog.token.text().strip(), dialog.remember.isChecked()
+        dialog.token.clear()
+        return result
+
+    def remember_authorisation(self, config, token, remember):
+        self.tokens[config.repository] = token
+        if remember:
+            try:
+                self.credentials.set(config.repository, token)
+            except LibraryError as exc:
+                return ' ' + str(exc)
+        return ''
+
     def discard(self):
-        kind, record, _ = self.selected()
-        if kind != 'Local' or QMessageBox.question(self, 'Delete changes',
-            'Remove this personal copy? The cached shared revision and project snapshots are retained.') != QMessageBox.Yes:
+        kind, record, name = self.selected()
+        if record is None:
+            return
+        if kind == 'Local':
+            if QMessageBox.question(self, 'Delete local material',
+                'Remove this personal copy? The shared database and project snapshots are retained.') != QMessageBox.Yes:
+                return
+            try:
+                self.window.pin_planning_materials()
+                self.library.discard_local(record.id)
+                self.window._refresh_material_profiles()
+                self.window.refresh_count_time_material_items()
+                self.refresh()
+            except Exception:
+                self.message.setText('Cannot delete the personal copy. Check local file permissions.')
             return
         try:
+            config = self.config()
+            client = self.client_factory(config)
+            if QMessageBox.question(self, 'Delete shared material',
+                f'Delete {name} from {config.repository} / {config.branch}?\n'
+                'This removes it from the shared database for all users. Saved project snapshots are retained.') != QMessageBox.Yes:
+                return
+            authorised = self.authorise(name, config, deleting=True)
+            if authorised is None:
+                return
+            token, remember = authorised
+        except LibraryError as exc:
+            self.message.setText(str(exc))
+            return
+        def deleted(remote):
             self.window.pin_planning_materials()
-            self.library.discard_local(record.id)
+            remaining = {identifier: r for identifier, r in self.library.shared.items() if identifier != remote.id}
+            self.library.install_shared(list(remaining.values()))
+            personal = self.library.personal.get(remote.id)
+            if personal is not None and material_record_key(personal) == material_record_key(remote):
+                self.library.discard_local(remote.id)
             self.window._refresh_material_profiles()
             self.window.refresh_count_time_material_items()
-            self.refresh()
-        except Exception:
-            self.message.setText('Cannot discard the personal copy. Check local file permissions.')
+            self.message.setText('Shared material deleted.' + self.remember_authorisation(config, token, remember))
+        self.run_job(lambda: client.delete(record, token), deleted)
 
     def settings(self):
         dialog = QDialog(self)
@@ -286,20 +341,10 @@ class MaterialManager(QDialog):
         try:
             config = self.config()
             client = self.client_factory(config)
-            token = self.tokens.get(config.repository)
-            if not token:
-                try:
-                    token = self.credentials.get(config.repository)
-                except LibraryError:
-                    token = None
-            remember = False
-            if not token:
-                dialog = AuthorisePublishing(name, config.repository, self)
-                if dialog.exec_() != QDialog.Accepted:
-                    dialog.token.clear()
-                    return
-                token, remember = dialog.token.text().strip(), dialog.remember.isChecked()
-                dialog.token.clear()
+            authorised = self.authorise(name, config)
+            if authorised is None:
+                return
+            token, remember = authorised
             remote = self.library.shared.get(record.id)
             summary = 'New shared material' if remote is None else f'Update revision {record.revision} → {remote.revision + 1}'
             if QMessageBox.question(self, 'Publish selected material',
@@ -310,13 +355,7 @@ class MaterialManager(QDialog):
             self.message.setText(str(exc))
             return
         def published(result):
-            self.tokens[config.repository] = token
-            message = 'Published successfully.'
-            if remember:
-                try:
-                    self.credentials.set(config.repository, token)
-                except LibraryError as exc:
-                    message += ' ' + str(exc)
+            message = 'Published successfully.' + self.remember_authorisation(config, token, remember)
             self.window.pin_planning_materials()
             records = dict(self.library.shared)
             records[result.id] = result
@@ -367,5 +406,6 @@ class MaterialManager(QDialog):
             event.ignore()
         else:
             super().closeEvent(event)
+
 
 

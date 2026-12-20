@@ -4,7 +4,7 @@ from unittest.mock import patch,Mock
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 import numpy as np,pyvista as pv
 from PyQt5.QtWidgets import QApplication,QDialog,QComboBox
-from gui_app import MainWindow
+from gui_app import RIETVELD_COUNT_TIME_LAWS,MainWindow
 from path_optimisation import optimisation_banks
 from prediction_io import load_prediction_csv_rows
 
@@ -31,6 +31,9 @@ class OptimisationTargetGuiTests(unittest.TestCase):
         self.w=MainWindow(enable_3d=False);self.w.model_mesh=pv.Cube().triangulate()
         self.w.current_model_to_stage_transform=lambda:(np.eye(3),np.zeros(3),'manual')
         self.w.custom_acquisition_profiles={};self.w.show_error=Mock();self.w.save_material_acquisition_library=Mock()
+        # Exercise planning for a legacy project explicitly; new projects no longer have defaults.
+        self.w.legacy_project_material_laws={'Al':RIETVELD_COUNT_TIME_LAWS['Al'].tolist()}
+        self.w.refresh_count_time_material_items('Al')
     def tearDown(self):self.w.close()
     def generate(self,target):
         w=self.w;w.pose_omega.setValue(-45)
@@ -42,7 +45,7 @@ class OptimisationTargetGuiTests(unittest.TestCase):
             return ({'average_length':a},{'average_length':b})
         w._iter_diffraction_bank_states_for_pose=paths
         w.populate_table_rows(w.prediction_table,[('G1','0','0','0',*(['']*8))],w.prediction_table.read_only_columns)
-        with patch('gui_app.enginx_rietveld_count_time_minutes',side_effect=lambda path,*_:path):
+        with patch('gui_app.enginx_rietveld_count_time_minutes',side_effect=lambda path,*_,**kwargs:path):
             w.generate_prediction_outputs()
             for _ in range(100):
                 if w._prediction_job is None:break
