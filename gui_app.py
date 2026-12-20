@@ -5878,6 +5878,8 @@ class MainWindow(QMainWindow):
         info_group = QGroupBox("Material Information")
         info_layout = QGridLayout(info_group)
         info_layout.setContentsMargins(10, 8, 10, 8)
+        info_layout.setColumnStretch(1, 1)
+        info_layout.setColumnStretch(3, 1)
         info_fields = {}
         info_original = {"value": {}}
         for index, (key, label) in enumerate((
@@ -5885,13 +5887,16 @@ class MainWindow(QMainWindow):
             ("manufacturing", "Manufacturing"),
             ("heat_treatment", "Heat treatment"),
             ("created_by", "Created by"),
-            ("created_date", "Created date (YYYY-MM-DD)"),
+            ("created_date", "Created date"),
             ("edited_by", "Edited by"),
-            ("edited_date", "Last edited date"),
+            ("edited_date", "Edited date"),
             ("notes", "Notes (optional)"),
         )):
             field = QLineEdit()
             field.setObjectName("materialInfo_" + key)
+            field.setMinimumWidth(85)
+            if key.endswith("_date"):
+                field.setPlaceholderText("YYYY-MM-DD")
             field.setReadOnly(key == "edited_date")
             info_fields[key] = field
             info_layout.addWidget(QLabel(label), index // 2, (index % 2) * 2)
