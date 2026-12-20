@@ -5909,13 +5909,33 @@ class MainWindow(QMainWindow):
             info_layout.addWidget(field, index // 2, (index % 2) * 2 + 1)
         left_layout.addWidget(info_group)
 
+        settings_group = QGroupBox("Calibration Settings (optional, shared by all measurements)")
+        settings_layout = QGridLayout(settings_group)
+        setting_fields = {}
+        mixed_settings = set()
+        mixed_text = "Mixed legacy values"
+        setting_keys = ("slit_distance_mm", "chopper_frequency_hz", "jaw_1_size_mm", "jaw_2_size_mm")
+        for index, (key, label) in enumerate(zip(setting_keys, (
+            "Slit position (mm)", "Chopper frequency (Hz)", "Jaw 1 size (mm)", "Jaw 2 size (mm)"))):
+            field = QLineEdit()
+            field.setObjectName("calibrationSetting_" + key)
+            field.setMinimumWidth(85)
+            field.setPlaceholderText("Optional" if index < 2 else "Opening or width x height")
+            setting_fields[key] = field
+            settings_layout.addWidget(QLabel(label), index // 2, (index % 2) * 2)
+            settings_layout.addWidget(field, index // 2, (index % 2) * 2 + 1)
+        settings_note = QLabel("Recorded settings do not affect fitting. Mixed legacy values are preserved; replace or clear a mixed field to apply one setting to every measurement.")
+        settings_note.setWordWrap(True)
+        settings_layout.addWidget(settings_note, 2, 0, 1, 4)
+        left_layout.addWidget(settings_group)
+
         measurements_group = QGroupBox("Calibration Measurements")
         measurements_layout = QVBoxLayout(measurements_group)
         measurements_layout.setContentsMargins(8, 10, 8, 8)
-        table = QTableWidget(0, 10)
+        table = QTableWidget(0, 6)
         table.setObjectName("calibrationMeasurements")
         table.setHorizontalHeaderLabels(
-            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty\n(microstrain)", "Bank", "Slit position\n(mm, optional)", "Chopper frequency\n(Hz, optional)", "Jaw 1 size\n(mm, optional)", "Jaw 2 size\n(mm, optional)"]
+            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty\n(microstrain)", "Bank"]
         )
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -5923,7 +5943,7 @@ class MainWindow(QMainWindow):
         table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         table.horizontalHeader().setDefaultSectionSize(90)
         table.horizontalHeader().setMinimumSectionSize(60)
-        for column, width in enumerate((85, 90, 85, 85, 115, 65, 90, 100, 85, 85)):
+        for column, width in enumerate((85, 90, 85, 85, 115, 65)):
             table.setColumnWidth(column, width)
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         table.setMinimumHeight(210)
@@ -5964,16 +5984,11 @@ class MainWindow(QMainWindow):
             for column, value in enumerate(values):
                 table.setItem(row, column, QTableWidgetItem("" if value == "" else str(value)))
             set_calibration_bank(table, row, observation.bank if observation is not None else None, bank_combo.currentText())
-            metadata = (
-                observation.slit_distance_mm if observation is not None else None,
-                observation.chopper_frequency_hz if observation is not None else None,
-                observation.jaw_1_size_mm if observation is not None else None,
-                observation.jaw_2_size_mm if observation is not None else None,
-            )
-            for column, value in enumerate(metadata, start=6):
-                item = QTableWidgetItem("" if value is None else str(value))
-                item.setToolTip("Optional record only; not used in fitting or exposure prediction. Jaw sizes can be a single opening or width x height in mm.")
-                table.setItem(row, column, item)
+            legacy = {key: getattr(observation, key) if observation is not None else None for key in setting_keys}
+            table.item(row, 0).setData(Qt.UserRole, legacy)
+            if observation is not None:
+                table.item(row, 0).setToolTip("Legacy recorded settings: " + ", ".join(
+                    f"{key}: {value}" for key, value in legacy.items() if value is not None))
 
 
         if current_profile is None:
@@ -5997,11 +6012,6 @@ class MainWindow(QMainWindow):
         summary_layout.addWidget(status)
         left_layout.addWidget(summary_group)
 
-        def optional_record(row, column, numeric=False):
-            item = table.item(row, column)
-            text = item.text().strip() if item is not None else ""
-            return (float(text) if numeric else text) if text else None
-
         def build_profile_from_table() -> MaterialAcquisitionProfile:
             observations = []
             for row in range(table.rowCount()):
@@ -6022,10 +6032,8 @@ class MainWindow(QMainWindow):
                             exposure_uamp=float(texts[3]),
                             uncertainty=float(texts[4]),
                             bank=table.cellWidget(row, 5).currentData(),
-                            slit_distance_mm=optional_record(row, 6, numeric=True),
-                            chopper_frequency_hz=optional_record(row, 7, numeric=True),
-                            jaw_1_size_mm=optional_record(row, 8),
-                            jaw_2_size_mm=optional_record(row, 9),
+                            **{key: (table.item(row, 0).data(Qt.UserRole) or {}).get(key)
+                               for key in mixed_settings if setting_fields[key].text().strip() == mixed_text},
                         )
                     )
                 except ValueError as exc:
@@ -6045,7 +6053,15 @@ class MainWindow(QMainWindow):
             )
             information = dict(info_original["value"])
             information.update({key: field.text().strip() for key, field in info_fields.items()})
-            return replace(profile, material_info={key: value for key, value in information.items() if value})
+            shared = {}
+            for key, field in setting_fields.items():
+                text = field.text().strip()
+                if text and not (key in mixed_settings and text == mixed_text):
+                    shared[key] = float(text) if key in setting_keys[:2] else text
+            normalized = AcquisitionObservation("settings", 0, 1, 1, 1, **shared)
+            shared = {key: getattr(normalized, key) for key in shared}
+            return replace(profile, material_info={key: value for key, value in information.items() if value},
+                           calibration_settings=shared)
 
         def profile_status_text(profile):
             return calibration_status(profile)
@@ -6118,7 +6134,7 @@ class MainWindow(QMainWindow):
         measurement_button_row.addStretch(1)
 
         def set_calibration_editable(editable: bool) -> None:
-            for widget in (material_edit, metric_edit, bank_combo, exposure_unit_edit, *supplied_mu_edits.values(), *info_fields.values(), table):
+            for widget in (material_edit, metric_edit, bank_combo, exposure_unit_edit, *supplied_mu_edits.values(), *info_fields.values(), *setting_fields.values(), table):
                 widget.setEnabled(editable)
             for button in (add_button, remove_button, fit_button, save_button):
                 button.setEnabled(editable)
@@ -6127,6 +6143,9 @@ class MainWindow(QMainWindow):
             table.setRowCount(0)
             material_edit.setText("")
             info_original["value"] = {}
+            mixed_settings.clear()
+            for field in setting_fields.values():
+                field.clear()
             for field in info_fields.values():
                 field.clear()
             metric_edit.setText("Microstrain uncertainty")
@@ -6165,6 +6184,16 @@ class MainWindow(QMainWindow):
                 info_original["value"] = dict(profile.material_info)
                 for key, field in info_fields.items():
                     field.setText(profile.material_info.get(key, ""))
+                for key, field in setting_fields.items():
+                    if key in profile.calibration_settings:
+                        field.setText(str(profile.calibration_settings[key]))
+                    else:
+                        values = {getattr(item, key) for item in profile.observations}
+                        if len(values) > 1:
+                            mixed_settings.add(key)
+                            field.setText(mixed_text)
+                        elif values and next(iter(values)) is not None:
+                            field.setText(str(next(iter(values))))
                 metric_edit.setText(profile.uncertainty_metric)
                 bank_combo.setCurrentText(profile.bank_scope if profile.bank_scope in ("Bank 1", "Bank 2") else "Both banks independently")
                 exposure_unit_edit.setText(profile.exposure_unit)

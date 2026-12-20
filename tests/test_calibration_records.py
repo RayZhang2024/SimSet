@@ -16,24 +16,32 @@ class CalibrationRecordTests(unittest.TestCase):
         information={'alloy_name':'IN718','manufacturing':'Forged','heat_treatment':'Aged',
                      'created_by':'Scientist','created_date':'2026-12-20','edited_by':'Reviewer',
                      'edited_date':'2026-12-20','notes':'Lot 42','future_field':'Preserved'}
-        profile=replace(original,material_info=information)
+        settings={'slit_distance_mm':-300.,'chopper_frequency_hz':25.,'jaw_1_size_mm':'4 x 4','jaw_2_size_mm':'3'}
+        profile=replace(original,material_info=information,calibration_settings=settings)
         record=MaterialRecord.local(profile)
         restored=MaterialRecord.from_dict(record.to_dict())
         self.assertEqual(restored.profile.material_info,information)
+        self.assertEqual(restored.profile.calibration_settings,settings)
         self.assertEqual(checked_profile(profile.to_dict(),publish=True).material_info,information)
         with tempfile.TemporaryDirectory() as folder:
             library=MaterialLibrary(Path(folder)/'materials.json')
             library.save_local(profile)
             reloaded=MaterialLibrary(Path(folder)/'materials.json')
             self.assertEqual(next(iter(reloaded.personal.values())).profile.material_info,information)
+            self.assertEqual(next(iter(reloaded.personal.values())).profile.calibration_settings,settings)
             library.install_shared([record])
             self.assertEqual(library.shared[record.id].profile.material_info,information)
+            self.assertEqual(library.shared[record.id].profile.calibration_settings,settings)
         for bank in (1,2):
             self.assertEqual(profile.required_uamp(15,8,10,bank=bank),original.required_uamp(15,8,10,bank=bank))
         old=original.to_dict();old.pop('material_info')
         self.assertEqual(MaterialAcquisitionProfile.from_dict(old).material_info,{})
         for bad in (None,[],{'notes':42}):
             with self.assertRaises(ValueError):MaterialAcquisitionProfile.from_dict(dict(old,material_info=bad))
+        old.pop('calibration_settings')
+        self.assertEqual(MaterialAcquisitionProfile.from_dict(old).calibration_settings,{})
+        for bad in (None,[],{'unknown':42},{'slit_distance_mm':math.nan},{'chopper_frequency_hz':-1}):
+            with self.assertRaises(ValueError):MaterialAcquisitionProfile.from_dict(dict(old,calibration_settings=bad))
     def test_optional_records_round_trip_and_do_not_change_fitting(self):
         observations=bank_observations()
         recorded=[replace(o,slit_distance_mm=-500.,chopper_frequency_hz=25.,jaw_1_size_mm='4 x 4',jaw_2_size_mm='3.5') for o in observations]
@@ -68,28 +76,55 @@ class CalibrationRecordTests(unittest.TestCase):
 class CalibrationRecordGuiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):cls.app=QApplication.instance() or QApplication([])
+    def test_mixed_legacy_settings_preserved_until_explicit_replacement(self):
+        original=both_profile()
+        observations=[replace(o,slit_distance_mm=(-5 if i==0 else 10),chopper_frequency_hz=25)
+                      for i,o in enumerate(original.observations)]
+        profile=fit_material_acquisition_profile(original.name,observations,bank_scope='Both banks independently')
+        w=MainWindow(enable_3d=False);w.custom_acquisition_profiles={profile.name:profile}
+        w.refresh_count_time_material_items(profile.name);w.show_error=Mock();w.save_material_acquisition_library=Mock()
+        def inspect(dialog):
+            field=dialog.findChild(QLineEdit,'calibrationSetting_slit_distance_mm')
+            self.assertEqual(field.text(),'Mixed legacy values')
+            save=next(b for b in dialog.findChildren(QPushButton) if b.text()=='Save Material')
+            save.click();w.show_error.assert_not_called()
+            saved=w.custom_acquisition_profiles[profile.name]
+            self.assertEqual([o.slit_distance_mm for o in saved.observations],[-5]+[10]*(len(observations)-1))
+            self.assertEqual(saved.calibration_settings,{'chopper_frequency_hz':25.})
+            self.assertNotIn('slit_distance_mm',saved.calibration_settings)
+            for bank in (1,2):self.assertEqual(saved.required_uamp(15,8,10,bank=bank),profile.required_uamp(15,8,10,bank=bank))
+            field.setText('-12.5');save.click();w.show_error.assert_not_called()
+            saved=w.custom_acquisition_profiles[profile.name]
+            self.assertEqual(saved.calibration_settings['slit_distance_mm'],-12.5)
+            self.assertTrue(all(o.slit_distance_mm is None for o in saved.observations))
+            field.clear();save.click();self.assertNotIn('slit_distance_mm',w.custom_acquisition_profiles[profile.name].calibration_settings)
+            return QDialog.Rejected
+        try:
+            with patch.object(QDialog,'exec_',inspect):w.open_material_acquisition_calibration_dialog()
+        finally:w.close()
     def test_edit_save_and_reload_optional_record_fields(self):
         w=MainWindow(enable_3d=False);profile=both_profile();w.custom_acquisition_profiles={profile.name:profile}
         w.refresh_count_time_material_items(profile.name);w.show_error=Mock();w.save_material_acquisition_library=Mock()
         def inspect(dialog):
             table=dialog.findChild(QTableWidget,'calibrationMeasurements')
-            self.assertEqual(table.columnCount(),10)
-            self.assertEqual([table.item(0,c).text() for c in range(6,10)],['']*4)
-            self.assertEqual(table.horizontalHeaderItem(6).text(),'Slit position\n(mm, optional)')
+            self.assertEqual(table.columnCount(),6)
             self.assertGreaterEqual(table.minimumHeight(),210)
-            self.assertLess(sum(table.columnWidth(i) for i in range(10)),950)
+            self.assertLess(sum(table.columnWidth(i) for i in range(6)),600)
             from PyQt5.QtWidgets import QHBoxLayout
             buttons=[next(b for b in dialog.findChildren(QPushButton) if b.text()==label)
                      for label in ('Add Measurement','Remove Selected','Fit Calibration','Save Material','Close')]
             self.assertTrue(any(all(layout.indexOf(button)>=0 for button in buttons)
                                 for layout in dialog.findChildren(QHBoxLayout)))
-            for column,text in enumerate(['-500','25','4 x 4','3.5'],6):table.item(0,column).setText(text)
+            keys=('slit_distance_mm','chopper_frequency_hz','jaw_1_size_mm','jaw_2_size_mm')
+            for key,text in zip(keys,['-500','25','4 x 4','3.5']):
+                dialog.findChild(QLineEdit,'calibrationSetting_'+key).setText(text)
             next(b for b in dialog.findChildren(QPushButton) if b.text()=='Save Material').click()
             w.show_error.assert_not_called()
-            item=w.custom_acquisition_profiles[profile.name].observations[0]
-            self.assertEqual(item.slit_distance_mm,-500);self.assertEqual(item.chopper_frequency_hz,25)
-            self.assertEqual(item.jaw_1_size_mm,'4 x 4');self.assertEqual(item.jaw_2_size_mm,'3.5')
-            self.assertEqual(table.item(0,6).text(),'-500.0');self.assertEqual(table.item(0,8).text(),'4 x 4')
+            saved=w.custom_acquisition_profiles[profile.name]
+            self.assertEqual(saved.calibration_settings,dict(zip(keys,[-500.,25.,'4 x 4','3.5'])))
+            self.assertEqual(dialog.findChild(QLineEdit,'calibrationSetting_slit_distance_mm').text(),'-500.0')
+            from diffraction.material_library import MaterialRecord,checked_profile
+            self.assertEqual(checked_profile(MaterialRecord.from_dict(MaterialRecord.local(saved).to_dict()).profile.to_dict(),publish=True).calibration_settings,saved.calibration_settings)
             self.assertTrue(all(getattr(w.custom_acquisition_profiles[profile.name].observations[1],name) is None for name in ('slit_distance_mm','chopper_frequency_hz','jaw_1_size_mm','jaw_2_size_mm')))
             return QDialog.Rejected
         try:
@@ -108,7 +143,7 @@ class CalibrationRecordGuiTests(unittest.TestCase):
                 self.assertTrue(dialog.findChild(QLineEdit,name).isHidden())
             table=dialog.findChild(QTableWidget,'calibrationMeasurements')
             self.assertEqual(table.horizontalHeaderItem(4).text().replace('\n',' '),'Fitting uncertainty (microstrain)')
-            self.assertLess(sum(table.columnWidth(i) for i in range(10)),1200)
+            self.assertLess(sum(table.columnWidth(i) for i in range(6)),600)
             dialog.findChild(QLineEdit,'materialInfo_alloy_name').setText('IN718')
             dialog.findChild(QLineEdit,'materialInfo_edited_by').setText('Editor')
             next(b for b in dialog.findChildren(QPushButton) if b.text()=='Save Material').click()

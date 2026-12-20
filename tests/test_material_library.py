@@ -372,7 +372,7 @@ class MaterialManagerTests(unittest.TestCase):
         self.assertEqual(self.window.custom_acquisition_profiles[newer].observations[0].exposure_uamp,20)
 
     def test_material_information_survives_project_save_and_load(self):
-        record=replace(self.record,profile=replace(self.record.profile,material_info={'alloy_name':'IN718','notes':'Lot 42'}))
+        record=replace(self.record,profile=replace(self.record.profile,material_info={'alloy_name':'IN718','notes':'Lot 42'},calibration_settings={'slit_distance_mm':-250.,'jaw_1_size_mm':'4 x 4'}))
         self.window.material_library.personal[record.id]=record
         self.window._refresh_material_profiles()
         self.window.refresh_count_time_material_items('Alloy')
@@ -380,6 +380,7 @@ class MaterialManagerTests(unittest.TestCase):
         self.window.save_project(path)
         self.window.load_project(path)
         self.assertEqual(self.window.custom_acquisition_profiles['Alloy'].material_info,record.profile.material_info)
+        self.assertEqual(self.window.custom_acquisition_profiles['Alloy'].calibration_settings,record.profile.calibration_settings)
 
 if __name__=='__main__':unittest.main()
 

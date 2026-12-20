@@ -136,11 +136,20 @@ new calibrated database material shares that name, the legacy law is offered as
 `Name [Legacy reference]`. No built-in entries are added to new projects.
 # Material descriptions
 
-The measurement table records optional signed slit position in millimetres. Existing
-files retain the historical `slit_distance_mm` JSON key for compatibility. Position
-is descriptive and does not enter calibration fitting; chopper frequency remains
-non-negative. The taller measurement table has a single row of measurement, fit,
-save and close controls.
+The Calibration Settings section records slit position, chopper frequency and both
+jaw sizes once for all measurements. Signed slit positions are supported; chopper
+frequency remains non-negative. These optional records do not affect fitting.
+New settings are stored in the profile's `calibration_settings` object, using the
+historical `slit_distance_mm` key for compatibility. Local, shared and project
+records all retain these settings.
+
+Older profiles with identical settings on every measurement populate the shared
+fields automatically. If old measurements differ, the field shows `Mixed legacy
+values`: saving it unchanged preserves each measurement's original value. Its
+individual values remain visible in run-label tooltips. Replacing or clearing that
+field explicitly applies a single value, or no value, to all measurements. New rows
+have no legacy value while a mixed field remains unchanged. The measurement table
+now has six columns and a single row of measurement, fit, save and close controls.
 
 The calibration editor includes optional material information: alloy or grade,
 manufacturing, heat treatment, creator and creation date, editor, last edited date,

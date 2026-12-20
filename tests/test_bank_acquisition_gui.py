@@ -27,7 +27,7 @@ class BankAcquisitionGuiTests(unittest.TestCase):
             scope=d.findChild(QComboBox,'materialBankScope')
             self.assertNotIn('Combined fit',[scope.itemText(i) for i in range(scope.count())])
             table=d.findChild(QTableWidget,'calibrationMeasurements')
-            self.assertEqual(table.columnCount(),10)
+            self.assertEqual(table.columnCount(),6)
             self.assertEqual([table.cellWidget(r,5).currentData() for r in range(table.rowCount())],[1,1,2,2])
             self.button(d,'Fit Calibration').click()
             summary=d.findChild(QPlainTextEdit,'calibrationSummary').toPlainText()
