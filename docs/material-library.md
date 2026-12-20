@@ -134,3 +134,16 @@ only that project's selected law. Subsequent saves embed its numerical values,
 so later changes to application constants do not change the saved project. If a
 new calibrated database material shares that name, the legacy law is offered as
 `Name [Legacy reference]`. No built-in entries are added to new projects.
+# Material descriptions
+
+The calibration editor includes optional material information: alloy or grade,
+manufacturing, heat treatment, creator and creation date, editor, last edited date,
+and notes. These fields travel with local materials, shared revisions and project
+snapshots. Saving fills an absent creation date and updates the last edited date;
+names are entered by the scientist. Existing materials without this information
+continue to load normally. Descriptions do not affect calibration calculations.
+
+The measurement table labels fitting uncertainty in microstrain. Legacy uncertainty
+metrics, exposure units and supplied bank attenuation values are preserved internally
+when editing existing profiles; their input fields are hidden from the editor.
+

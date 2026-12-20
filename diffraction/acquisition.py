@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -109,6 +109,7 @@ class MaterialAcquisitionProfile:
     rms_log_residual: Optional[float]
     bank_profiles: tuple["MaterialAcquisitionProfile", ...] = ()
     requires_bank_assignment: bool = False
+    material_info: dict[str, str] = field(default_factory=dict)
 
     @property
     def available_banks(self) -> tuple[int, ...]:
@@ -194,6 +195,7 @@ class MaterialAcquisitionProfile:
         return {
             "name": self.name,
             "schema_version": 2,
+            "material_info": dict(self.material_info),
             "bank_profiles": [profile.to_dict() for profile in self.bank_profiles],
             "requires_bank_assignment": self.requires_bank_assignment,
             "uncertainty_metric": self.uncertainty_metric,
@@ -208,6 +210,12 @@ class MaterialAcquisitionProfile:
 
     @classmethod
     def from_dict(cls, payload: dict) -> "MaterialAcquisitionProfile":
+        material_info = payload.get("material_info", {})
+        if not isinstance(material_info, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in material_info.items()
+        ):
+            raise ValueError("Material information must contain text fields.")
         observations = tuple(
             AcquisitionObservation.from_dict(item) for item in payload.get("observations", [])
         )
@@ -222,6 +230,7 @@ class MaterialAcquisitionProfile:
         if not legacy and scope == "Both banks independently" and not children:
             needs_assignment = True
         return cls(
+            material_info=dict(material_info),
             bank_profiles=children,
             requires_bank_assignment=needs_assignment,
             name=str(payload["name"]).strip(),

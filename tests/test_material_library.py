@@ -371,6 +371,16 @@ class MaterialManagerTests(unittest.TestCase):
         self.assertEqual(self.window.count_time_material.currentText(),newer)
         self.assertEqual(self.window.custom_acquisition_profiles[newer].observations[0].exposure_uamp,20)
 
+    def test_material_information_survives_project_save_and_load(self):
+        record=replace(self.record,profile=replace(self.record.profile,material_info={'alloy_name':'IN718','notes':'Lot 42'}))
+        self.window.material_library.personal[record.id]=record
+        self.window._refresh_material_profiles()
+        self.window.refresh_count_time_material_items('Alloy')
+        path=Path(self.temp.name)/'information.simsetup'
+        self.window.save_project(path)
+        self.window.load_project(path)
+        self.assertEqual(self.window.custom_acquisition_profiles['Alloy'].material_info,record.profile.material_info)
+
 if __name__=='__main__':unittest.main()
 
 

@@ -3,12 +3,37 @@ from pathlib import Path
 from dataclasses import replace
 from unittest.mock import Mock,patch
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
-from PyQt5.QtWidgets import QApplication,QDialog,QTableWidget,QPushButton
+from PyQt5.QtWidgets import QApplication,QDialog,QTableWidget,QPushButton,QLineEdit
 from diffraction.acquisition import AcquisitionObservation,fit_material_acquisition_profile,save_material_acquisition_profiles,load_material_acquisition_profiles
 from test_bank_acquisition import bank_observations,both_profile
 from gui_app import MainWindow
 
 class CalibrationRecordTests(unittest.TestCase):
+    def test_material_information_round_trip_and_legacy_defaults(self):
+        from diffraction.acquisition import MaterialAcquisitionProfile
+        from diffraction.material_library import MaterialRecord, MaterialLibrary, checked_profile
+        original=both_profile()
+        information={'alloy_name':'IN718','manufacturing':'Forged','heat_treatment':'Aged',
+                     'created_by':'Scientist','created_date':'2026-12-20','edited_by':'Reviewer',
+                     'edited_date':'2026-12-20','notes':'Lot 42','future_field':'Preserved'}
+        profile=replace(original,material_info=information)
+        record=MaterialRecord.local(profile)
+        restored=MaterialRecord.from_dict(record.to_dict())
+        self.assertEqual(restored.profile.material_info,information)
+        self.assertEqual(checked_profile(profile.to_dict(),publish=True).material_info,information)
+        with tempfile.TemporaryDirectory() as folder:
+            library=MaterialLibrary(Path(folder)/'materials.json')
+            library.save_local(profile)
+            reloaded=MaterialLibrary(Path(folder)/'materials.json')
+            self.assertEqual(next(iter(reloaded.personal.values())).profile.material_info,information)
+            library.install_shared([record])
+            self.assertEqual(library.shared[record.id].profile.material_info,information)
+        for bank in (1,2):
+            self.assertEqual(profile.required_uamp(15,8,10,bank=bank),original.required_uamp(15,8,10,bank=bank))
+        old=original.to_dict();old.pop('material_info')
+        self.assertEqual(MaterialAcquisitionProfile.from_dict(old).material_info,{})
+        for bad in (None,[],{'notes':42}):
+            with self.assertRaises(ValueError):MaterialAcquisitionProfile.from_dict(dict(old,material_info=bad))
     def test_optional_records_round_trip_and_do_not_change_fitting(self):
         observations=bank_observations()
         recorded=[replace(o,slit_distance_mm=500.,chopper_frequency_hz=25.,jaw_1_size_mm='4 x 4',jaw_2_size_mm='3.5') for o in observations]
@@ -55,6 +80,38 @@ class CalibrationRecordGuiTests(unittest.TestCase):
             self.assertEqual(item.jaw_1_size_mm,'4 x 4');self.assertEqual(item.jaw_2_size_mm,'3.5')
             self.assertEqual(table.item(0,6).text(),'500.0');self.assertEqual(table.item(0,8).text(),'4 x 4')
             self.assertTrue(all(getattr(w.custom_acquisition_profiles[profile.name].observations[1],name) is None for name in ('slit_distance_mm','chopper_frequency_hz','jaw_1_size_mm','jaw_2_size_mm')))
+            return QDialog.Rejected
+        try:
+            with patch.object(QDialog,'exec_',inspect):w.open_material_acquisition_calibration_dialog()
+        finally:w.close()
+
+    def test_simplified_editor_preserves_legacy_settings_and_material_information(self):
+        from diffraction.acquisition import fit_material_acquisition_profile
+        profile=fit_material_acquisition_profile('Legacy',bank_observations()[:1],bank_scope='Bank 1',
+                    supplied_mu_per_mm=0.123456789,uncertainty_metric='Legacy metric')
+        profile=replace(profile,material_info={'created_by':'Original','created_date':'2020-01-02','future':'Keep'})
+        w=MainWindow(enable_3d=False);w.custom_acquisition_profiles={profile.name:profile}
+        w.refresh_count_time_material_items(profile.name);w.show_error=Mock();w.save_material_acquisition_library=Mock()
+        def inspect(dialog):
+            for name in ('materialUncertaintyMetric','materialExposureUnit','bank1Mu','bank2Mu'):
+                self.assertTrue(dialog.findChild(QLineEdit,name).isHidden())
+            table=dialog.findChild(QTableWidget,'calibrationMeasurements')
+            self.assertEqual(table.horizontalHeaderItem(4).text().replace('\n',' '),'Fitting uncertainty (microstrain)')
+            self.assertLess(sum(table.columnWidth(i) for i in range(10)),1200)
+            dialog.findChild(QLineEdit,'materialInfo_alloy_name').setText('IN718')
+            dialog.findChild(QLineEdit,'materialInfo_edited_by').setText('Editor')
+            next(b for b in dialog.findChildren(QPushButton) if b.text()=='Save Material').click()
+            w.show_error.assert_not_called()
+            saved=w.custom_acquisition_profiles[profile.name]
+            self.assertEqual(saved.material_info['created_by'],'Original')
+            self.assertEqual(saved.material_info['created_date'],'2020-01-02')
+            self.assertEqual(saved.material_info['alloy_name'],'IN718')
+            self.assertEqual(saved.material_info['edited_by'],'Editor')
+            self.assertEqual(saved.material_info['future'],'Keep')
+            self.assertTrue(saved.material_info['edited_date'])
+            self.assertEqual(saved.uncertainty_metric,'Legacy metric')
+            self.assertEqual(saved.exposure_unit,'uAmp')
+            self.assertAlmostEqual(saved.mu_per_mm,profile.mu_per_mm,places=7)
             return QDialog.Rejected
         try:
             with patch.object(QDialog,'exec_',inspect):w.open_material_acquisition_calibration_dialog()

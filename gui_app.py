@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
+from datetime import date
 import csv
 import io
 import json
@@ -31,6 +33,7 @@ from PyQt5.QtWidgets import (
     QFormLayout,
     QFrame,
     QGroupBox,
+    QGridLayout,
     QHeaderView,
     QHBoxLayout,
     QLabel,
@@ -5862,13 +5865,38 @@ class MainWindow(QMainWindow):
             field.setObjectName(f"bank{bank}Mu")
             field.setPlaceholderText("Optional for a single path length")
         form.addRow("Material name", material_edit)
-        form.addRow("Uncertainty metric", metric_edit)
         form.addRow("Detector/bank basis", bank_combo)
-        form.addRow("Exposure unit", exposure_unit_edit)
-        form.addRow("Bank 1 effective mu (mm^-1)", supplied_mu_edits[1])
-        form.addRow("Bank 2 effective mu (mm^-1)", supplied_mu_edits[2])
+        # Keep legacy calibration settings intact without exposing extra inputs.
+        metric_edit.setObjectName("materialUncertaintyMetric")
+        exposure_unit_edit.setObjectName("materialExposureUnit")
+        for field in (metric_edit, exposure_unit_edit, *supplied_mu_edits.values()):
+            field.setParent(profile_group)
+            field.hide()
         profile_layout.addLayout(form)
         left_layout.addWidget(profile_group)
+
+        info_group = QGroupBox("Material Information")
+        info_layout = QGridLayout(info_group)
+        info_layout.setContentsMargins(10, 8, 10, 8)
+        info_fields = {}
+        info_original = {"value": {}}
+        for index, (key, label) in enumerate((
+            ("alloy_name", "Alloy / grade"),
+            ("manufacturing", "Manufacturing"),
+            ("heat_treatment", "Heat treatment"),
+            ("created_by", "Created by"),
+            ("created_date", "Created date (YYYY-MM-DD)"),
+            ("edited_by", "Edited by"),
+            ("edited_date", "Last edited date"),
+            ("notes", "Notes (optional)"),
+        )):
+            field = QLineEdit()
+            field.setObjectName("materialInfo_" + key)
+            field.setReadOnly(key == "edited_date")
+            info_fields[key] = field
+            info_layout.addWidget(QLabel(label), index // 2, (index % 2) * 2)
+            info_layout.addWidget(field, index // 2, (index % 2) * 2 + 1)
+        left_layout.addWidget(info_group)
 
         measurements_group = QGroupBox("Calibration Measurements")
         measurements_layout = QVBoxLayout(measurements_group)
@@ -5876,14 +5904,16 @@ class MainWindow(QMainWindow):
         table = QTableWidget(0, 10)
         table.setObjectName("calibrationMeasurements")
         table.setHorizontalHeaderLabels(
-            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty", "Bank", "Slit distance\n(mm, optional)", "Chopper frequency\n(Hz, optional)", "Jaw 1 size\n(mm, optional)", "Jaw 2 size\n(mm, optional)"]
+            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty\n(microstrain)", "Bank", "Slit distance\n(mm, optional)", "Chopper frequency\n(Hz, optional)", "Jaw 1 size\n(mm, optional)", "Jaw 2 size\n(mm, optional)"]
         )
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         table.setAlternatingRowColors(True)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        table.horizontalHeader().setDefaultSectionSize(140)
-        table.setColumnWidth(5, 90)
+        table.horizontalHeader().setDefaultSectionSize(105)
+        table.horizontalHeader().setMinimumSectionSize(60)
+        for column, width in enumerate((95, 105, 95, 95, 125, 70, 105, 115, 95, 95)):
+            table.setColumnWidth(column, width)
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         table.setMinimumHeight(120)
         measurements_layout.addWidget(table)
@@ -5947,8 +5977,8 @@ class MainWindow(QMainWindow):
         status.setMinimumHeight(62)
         status.setMaximumHeight(88)
         status.setPlainText(
-            "Assign a bank to each run. Each bank needs its own measurements. A single path only predicts that path unless "
-            "effective mu is supplied; two or more distinct path lengths fit mu."
+            "Assign a bank to each run. Each bank needs its own measurements. A single path only predicts that path. Add a distinct path to fit attenuation. Existing "
+            "supplied attenuation values are retained when editing older materials."
         )
         summary_group = QGroupBox("Calibration Summary")
         summary_layout = QVBoxLayout(summary_group)
@@ -5994,7 +6024,7 @@ class MainWindow(QMainWindow):
                 for bank, field in supplied_mu_edits.items()
                 if bank_combo.currentText() in ("Both banks independently", f"Bank {bank}")
             }
-            return fit_material_acquisition_profile(
+            profile = fit_material_acquisition_profile(
                 material_edit.text(),
                 observations,
                 uncertainty_metric=metric_edit.text(),
@@ -6002,6 +6032,9 @@ class MainWindow(QMainWindow):
                 exposure_unit=exposure_unit_edit.text(),
                 supplied_mu_by_bank=supplied_mus,
             )
+            information = dict(info_original["value"])
+            information.update({key: field.text().strip() for key, field in info_fields.items()})
+            return replace(profile, material_info={key: value for key, value in information.items() if value})
 
         def profile_status_text(profile):
             return calibration_status(profile)
@@ -6033,6 +6066,10 @@ class MainWindow(QMainWindow):
         def save_profile() -> None:
             try:
                 profile = build_profile_from_table()
+                information = dict(profile.material_info)
+                information.setdefault("created_date", date.today().isoformat())
+                information["edited_date"] = date.today().isoformat()
+                profile = replace(profile, material_info=information)
                 previous_name = loaded_custom_name["value"]
                 if profile.name in self.custom_acquisition_profiles and profile.name != previous_name:
                     raise ValueError("A calibrated material with this name already exists. Select it to edit it.")
@@ -6073,7 +6110,7 @@ class MainWindow(QMainWindow):
         left_layout.addLayout(action_row)
 
         def set_calibration_editable(editable: bool) -> None:
-            for widget in (material_edit, metric_edit, bank_combo, exposure_unit_edit, *supplied_mu_edits.values(), table):
+            for widget in (material_edit, metric_edit, bank_combo, exposure_unit_edit, *supplied_mu_edits.values(), *info_fields.values(), table):
                 widget.setEnabled(editable)
             for button in (add_button, remove_button, fit_button, save_button):
                 button.setEnabled(editable)
@@ -6081,6 +6118,9 @@ class MainWindow(QMainWindow):
         def clear_calibration_inputs() -> None:
             table.setRowCount(0)
             material_edit.setText("")
+            info_original["value"] = {}
+            for field in info_fields.values():
+                field.clear()
             metric_edit.setText("Microstrain uncertainty")
             bank_combo.setCurrentText("Both banks independently")
             exposure_unit_edit.setText("uAmp")
@@ -6114,13 +6154,16 @@ class MainWindow(QMainWindow):
                                                else self.material_origins.get(str(name)))
                 loaded_custom_name["value"] = profile.name
                 material_edit.setText(profile.name)
+                info_original["value"] = dict(profile.material_info)
+                for key, field in info_fields.items():
+                    field.setText(profile.material_info.get(key, ""))
                 metric_edit.setText(profile.uncertainty_metric)
                 bank_combo.setCurrentText(profile.bank_scope if profile.bank_scope in ("Bank 1", "Bank 2") else "Both banks independently")
                 exposure_unit_edit.setText(profile.exposure_unit)
                 for bank in profile.available_banks:
                     curve = profile.for_bank(bank)
                     if curve.mode == "supplied_mu" and curve.mu_per_mm is not None:
-                        supplied_mu_edits[bank].setText(f"{curve.mu_per_mm:.8g}")
+                        supplied_mu_edits[bank].setText(repr(curve.mu_per_mm))
                 for observation in profile.observations:
                     add_row(observation)
                 status.setPlainText(profile_status_text(profile))
@@ -6130,8 +6173,8 @@ class MainWindow(QMainWindow):
             editor_origin["value"] = None
             add_row()
             status.setPlainText(
-                "Assign a bank to each run. Each bank needs its own measurements. A single path only predicts that path unless "
-                "effective mu is supplied; two or more distinct path lengths fit mu."
+                "Assign a bank to each run. Each bank needs its own measurements. A single path only predicts that path. Add a distinct path to fit attenuation. Existing "
+                "supplied attenuation values are retained when editing older materials."
             )
             clear_fit_plot("Enter calibration observations, then select Fit Calibration")
 
