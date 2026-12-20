@@ -1,0 +1,16 @@
+numpy
+# Windows Qt/VTK stack confirmed on tested tree c35cde5 with Intel Iris Xe.
+# Upgrade these together only after the Pick Point viewer is checked again.
+PyQt5==5.15.11
+pyvista==0.47.1
+pyvistaqt==0.11.3
+vtk==9.6.1
+trimesh
+astropy
+tifffile
+scipy
+matplotlib
+h5py
+
+# Windows Credential Manager for optional material publishing authorisation.
+keyring>=25,<26
