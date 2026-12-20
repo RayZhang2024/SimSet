@@ -136,6 +136,12 @@ new calibrated database material shares that name, the legacy law is offered as
 `Name [Legacy reference]`. No built-in entries are added to new projects.
 # Material descriptions
 
+The measurement table records optional signed slit position in millimetres. Existing
+files retain the historical `slit_distance_mm` JSON key for compatibility. Position
+is descriptive and does not enter calibration fitting; chopper frequency remains
+non-negative. The taller measurement table has a single row of measurement, fit,
+save and close controls.
+
 The calibration editor includes optional material information: alloy or grade,
 manufacturing, heat treatment, creator and creation date, editor, last edited date,
 and notes. These fields travel with local materials, shared revisions and project

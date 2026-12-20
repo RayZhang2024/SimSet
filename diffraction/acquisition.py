@@ -25,15 +25,18 @@ class AcquisitionObservation:
     def __post_init__(self) -> None:
         if self.bank not in (None, 1, 2):
             raise ValueError("Calibration bank must be Bank 1 or Bank 2.")
-        for field, label in (("slit_distance_mm", "Slit distance"), ("chopper_frequency_hz", "Chopper frequency")):
+        # Historical storage key retained for existing projects; position is signed.
+        for field, label in (("slit_distance_mm", "Slit position"), ("chopper_frequency_hz", "Chopper frequency")):
             value = getattr(self, field)
             if value is not None and str(value).strip() == "":
                 object.__setattr__(self, field, None)
                 continue
             if value is not None:
                 number = float(value)
-                if not math.isfinite(number) or number < 0:
-                    raise ValueError(f"{label} must be finite and non-negative when recorded.")
+                if not math.isfinite(number):
+                    raise ValueError(f"{label} must be finite when recorded.")
+                if field == "chopper_frequency_hz" and number < 0:
+                    raise ValueError(f"{label} must be non-negative when recorded.")
                 object.__setattr__(self, field, number)
         for field in ("jaw_1_size_mm", "jaw_2_size_mm"):
             value = getattr(self, field)

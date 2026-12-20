@@ -5909,18 +5909,18 @@ class MainWindow(QMainWindow):
         table = QTableWidget(0, 10)
         table.setObjectName("calibrationMeasurements")
         table.setHorizontalHeaderLabels(
-            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty\n(microstrain)", "Bank", "Slit distance\n(mm, optional)", "Chopper frequency\n(Hz, optional)", "Jaw 1 size\n(mm, optional)", "Jaw 2 size\n(mm, optional)"]
+            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty\n(microstrain)", "Bank", "Slit position\n(mm, optional)", "Chopper frequency\n(Hz, optional)", "Jaw 1 size\n(mm, optional)", "Jaw 2 size\n(mm, optional)"]
         )
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         table.setAlternatingRowColors(True)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        table.horizontalHeader().setDefaultSectionSize(105)
+        table.horizontalHeader().setDefaultSectionSize(90)
         table.horizontalHeader().setMinimumSectionSize(60)
-        for column, width in enumerate((95, 105, 95, 95, 125, 70, 105, 115, 95, 95)):
+        for column, width in enumerate((85, 90, 85, 85, 115, 65, 90, 100, 85, 85)):
             table.setColumnWidth(column, width)
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        table.setMinimumHeight(120)
+        table.setMinimumHeight(210)
         measurements_layout.addWidget(table)
         left_layout.addWidget(measurements_group, stretch=1)
 
@@ -6099,10 +6099,8 @@ class MainWindow(QMainWindow):
         measurement_button_row = QHBoxLayout()
         measurement_button_row.addWidget(add_button)
         measurement_button_row.addWidget(remove_button)
-        measurement_button_row.addStretch(1)
         measurements_layout.addLayout(measurement_button_row)
 
-        action_row = QHBoxLayout()
         fit_button = QPushButton("Fit Calibration")
         fit_button.clicked.connect(fit_preview)
         save_button = QPushButton("Save Material")
@@ -6110,9 +6108,8 @@ class MainWindow(QMainWindow):
         close_button = QPushButton("Close")
         close_button.clicked.connect(dialog.reject)
         for button in (fit_button, save_button, close_button):
-            action_row.addWidget(button)
-        action_row.addStretch(1)
-        left_layout.addLayout(action_row)
+            measurement_button_row.addWidget(button)
+        measurement_button_row.addStretch(1)
 
         def set_calibration_editable(editable: bool) -> None:
             for widget in (material_edit, metric_edit, bank_combo, exposure_unit_edit, *supplied_mu_edits.values(), *info_fields.values(), table):
