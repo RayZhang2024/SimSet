@@ -119,6 +119,11 @@ class MaterialLibraryTests(unittest.TestCase):
             with self.assertRaises(LibraryError) as caught:store.set('science/materials','test-credential')
         self.assertNotIn('test-credential',str(caught.exception));self.assertFalse(self.path.exists())
 
+    def test_update_after_final_shared_file_deleted_returns_empty_library(self):
+        transport=Mock(side_effect=[Response({'sha':'d'*40}),HTTPError('url',404,'',{},None)])
+        self.assertEqual(GitHubMaterials(self.config,transport).download(),[])
+        self.assertEqual(transport.call_count,2)
+
     def test_shared_delete_uses_sha_and_rejects_conflicts_or_auth_failures(self):
         shared=replace(self.record,revision=1,base_sha='a'*40)
         transport=Mock(side_effect=[Response(self.remote(shared)),Response({'content':None,'commit':{'sha':'c'*40}})])

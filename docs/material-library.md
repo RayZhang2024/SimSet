@@ -124,7 +124,8 @@ with that SHA. A stale record, concurrent edit, rejected authorisation or networ
 failure leaves the local cache and project inputs intact. A successful deletion
 removes the shared cache entry and any identical local mirror, while preserving
 modified personal copies and all saved/current project snapshots. Other users
-receive the removal through Update database.
+receive the removal through Update database. An absent materials folder on an
+existing repository/branch is an empty library, including after deleting its last file.
 
 Built-in reference entries are removed from the manager, editor and new Plan
 selections. Historical numerical law code remains solely to reopen old projects

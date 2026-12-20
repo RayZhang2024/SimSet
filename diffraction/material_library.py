@@ -291,9 +291,9 @@ class GitHubMaterials:
             if exc.code == 404 and missing:
                 return None
             if exc.code in (409, 422):
-                raise PublishConflict('The remote material changed. Update library, compare the revisions and retry explicitly.') from None
+                raise PublishConflict('The remote material changed. Update database, compare the revisions and retry explicitly.') from None
             if exc.code in (401, 403):
-                raise LibraryError('GitHub rejected authorisation. Use Forget saved token, then Publish to enter a replacement, or check repository permissions and branch rules.') from None
+                raise LibraryError('GitHub rejected authorisation. Use Forget saved token, then retry the operation to enter a replacement, or check repository permissions and branch rules.') from None
             raise LibraryError(f'GitHub request failed (HTTP {exc.code}). Check the repository and branch.') from None
         except (URLError, TimeoutError, OSError):
             raise LibraryError('GitHub is unavailable or the request timed out. Local edits are preserved.') from None
@@ -320,7 +320,9 @@ class GitHubMaterials:
             raise LibraryError('Invalid shared-library commit.')
         listing = self.request('materials', missing=True, ref=commit['sha'])
         if listing is None:
-            raise LibraryError('Shared materials folder not found. Check repository setup.')
+            # Deleting the final file removes the folder from a Git tree. The
+            # repository/branch was validated above, so this is an empty library.
+            return []
         if not isinstance(listing, list) or len(listing) >= 1000:
             raise LibraryError('Unsupported shared library listing size.')
         records = []
@@ -342,7 +344,7 @@ class GitHubMaterials:
         checked_profile(local.profile.to_dict(), publish=True)
         remote = self.get_record(local.id, token)
         if (remote is None and local.base_sha) or (remote is not None and remote.base_sha != local.base_sha):
-            raise PublishConflict('The remote material differs from the local base. Update library and compare before publishing.')
+            raise PublishConflict('The remote material differs from the local base. Update database and compare before publishing.')
         revision = (remote.revision if remote else 0) + 1
         record = replace(local, revision=revision, published_at=datetime.now(timezone.utc).isoformat(), base_sha='')
         payload = {'message': f'Publish material {local.profile.name} revision {revision}', 'branch': self.config.branch,
@@ -356,7 +358,7 @@ class GitHubMaterials:
                 raise ValueError()
             return replace(record, base_sha=sha)
         except (KeyError, TypeError, ValueError):
-            raise LibraryError('Publication response was incomplete. Update library to verify before retrying.') from None
+            raise LibraryError('Publication response was incomplete. Update database to verify before retrying.') from None
 
 
 
