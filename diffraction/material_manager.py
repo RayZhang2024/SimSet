@@ -78,8 +78,8 @@ class MaterialManager(QDialog):
             layout.addWidget(widget)
         actions = QHBoxLayout()
         self.buttons = {}
-        for label, slot in [('Add', self.add), ('Edit / save locally', self.edit),
-                            ('Discard local', self.discard), ('Update library', self.update_library),
+        for label, slot in [('Add', self.add), ('Edit', self.edit),
+                            ('Delete', self.discard), ('Update database', self.update_library),
                             ('Publish…', self.publish), ('Close', self.reject)]:
             button = QPushButton(label)
             button.clicked.connect(slot)
@@ -141,9 +141,9 @@ class MaterialManager(QDialog):
     def selection_changed(self):
         kind, record, _ = self.selected()
         busy = self._task is not None
-        self.buttons['Edit / save locally'].setEnabled(not busy and kind is not None)
+        self.buttons['Edit'].setEnabled(not busy and kind is not None)
         self.buttons['Publish…'].setEnabled(not busy and record is not None and kind != 'Shared')
-        self.buttons['Discard local'].setEnabled(not busy and kind == 'Local')
+        self.buttons['Delete'].setEnabled(not busy and kind == 'Local')
         self.summary.setText('' if record is None else
             f'ID {record.id} · Bank calibrations {record.profile.available_banks} · Published {record.published_at or "not yet"}')
 
@@ -167,7 +167,7 @@ class MaterialManager(QDialog):
 
     def discard(self):
         kind, record, _ = self.selected()
-        if kind != 'Local' or QMessageBox.question(self, 'Discard local changes',
+        if kind != 'Local' or QMessageBox.question(self, 'Delete changes',
             'Remove this personal copy? The cached shared revision and project snapshots are retained.') != QMessageBox.Yes:
             return
         try:
@@ -248,7 +248,7 @@ class MaterialManager(QDialog):
                 except LibraryError as exc:
                     self.message.setText(str(exc))
                 except Exception:
-                    self.message.setText('Operation completed remotely but could not be saved locally. Update library to verify.')
+                    self.message.setText('Operation completed remotely but could not be saved locally. Update database to verify.')
             task.value = None
             task.deleteLater()
             self.refresh()
@@ -323,7 +323,7 @@ class MaterialManager(QDialog):
         kind, record, _ = self.selected()
         remote = None if record is None else self.library.shared.get(record.id)
         if record is None or remote is None:
-            self.message.setText('Update library and select a local/project material with the same shared identifier.')
+            self.message.setText('Update database and select a local/project material with the same shared identifier.')
             return
         dialog = QDialog(self)
         dialog.setWindowTitle('Compare shared revision')

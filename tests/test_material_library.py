@@ -198,6 +198,23 @@ class MaterialManagerTests(unittest.TestCase):
         self.window.count_time_material.setCurrentText(alias);self.window.save_project(path);self.window.load_project(path)
         self.assertEqual(self.window.count_time_material.currentText(),alias);self.assertIn(alias,self.window.custom_acquisition_profiles)
 
+    def test_requested_labels_and_local_only_delete_confirmation(self):
+        manager=MaterialManager(self.window,credentials=Mock(),client_factory=Mock())
+        self.addCleanup(manager.close)
+        for label in ('Edit','Delete','Update database'):self.assertIn(label,manager.buttons)
+        for label in ('Edit / save locally','Discard local','Update library'):self.assertNotIn(label,manager.buttons)
+        self.select(manager,'Local')
+        with patch.object(QMessageBox,'question',return_value=QMessageBox.No) as confirm:manager.buttons['Delete'].click()
+        confirm.assert_called_once()
+        self.assertIn(self.record.id,self.library.personal)
+        shared=replace(self.record,revision=1,base_sha='a'*40)
+        self.library.install_shared([shared]);manager.refresh();self.select(manager,'Shared')
+        self.assertFalse(manager.buttons['Delete'].isEnabled())
+        self.select(manager,'Local')
+        with patch.object(QMessageBox,'question',return_value=QMessageBox.Yes):manager.buttons['Delete'].click()
+        self.assertNotIn(self.record.id,self.library.personal)
+        self.assertIn(self.record.id,self.library.shared)
+
     def test_update_pins_active_profiles_and_adoption_is_explicit(self):
         shared=replace(self.record,revision=2,profile=profile(exposure=20),base_sha='b'*40)
         client=Mock();client.download.return_value=[shared]

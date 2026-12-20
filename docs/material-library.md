@@ -2,7 +2,7 @@
 
 Open **Manage Materials** from the experiment planning menu. The table shows
 built-in, shared, local and project snapshot records, their revisions and status.
-**Add** and **Edit / save locally** open the existing calibration editor, including
+**Add** and **Edit** open the existing calibration editor, including
 its Bank 1/Bank 2 measurements, fitting controls and plots. **Save Material** in
 that editor saves locally and works offline without publishing credentials.
 
@@ -50,7 +50,7 @@ Each shared record is stored as `materials/<uuid>.json`, containing record schem
 version 1, ID, integer revision, publication timestamp and the full existing
 acquisition profile (schema version 2). One Contents API write publishes one
 selected record; unrelated materials are untouched. The first publication can
-create the `materials` directory. **Update library** pins the branch to one
+create the `materials` directory. **Update database** pins the branch to one
 commit before listing and reading files to avoid mixed revisions. Malformed
 profiles abort the update and preserve the old cache. A listing with 1,000 entries
 is rejected rather than partly downloaded.
@@ -83,11 +83,11 @@ exception content are not displayed or logged.
 Before publication, the remote record is compared with the saved base SHA. The
 update includes GitHub's expected SHA, so concurrent edits cannot overwrite each
 other silently. A conflict does not trigger an automatic write retry. Choose
-**Update library**, then select the local record and **Compare / resolve**.
+**Update database**, then select the local record and **Compare / resolve**.
 The comparison shows both complete versions. **Keep local changes on this
 shared base** explicitly updates the local base to the displayed shared version.
 Publishing must be requested again and will still detect another concurrent
-change. **Discard local** reverts to the cached approved record instead.
+change. **Delete** reverts to the cached approved record instead.
 
 ## Verification boundaries
 
