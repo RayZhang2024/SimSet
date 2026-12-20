@@ -1,13 +1,13 @@
 # Local and shared acquisition materials
 
 Open **Manage Materials** from the experiment planning menu. The table shows
-built-in, shared, local and project snapshot records, their revisions and status.
+built-in, shared and local database records, their revisions and status. Project
+snapshots remain in the Plan workflow.
 **Add** and **Edit** open the existing calibration editor, including
 its Bank 1/Bank 2 measurements, fitting controls and plots. **Save Material** in
 that editor saves locally and works offline without publishing credentials.
 
-A shared original stays visible when a personal modification exists. **Discard
-local** removes the personal copy and reveals the cached approved record. The
+A shared original stays visible when a personal modification exists. **Delete** removes the personal copy and reveals the cached approved record. The
 planning dropdown disambiguates different IDs with the same name using an ID
 suffix. Conflicts are also marked in the manager.
 
@@ -27,9 +27,13 @@ Projects save the selected profile snapshots, IDs, revisions and display names.
 Opening a project overlays its records in memory without changing either
 persistent library. Saving an unrelated material cannot persist project snapshots
 into the personal file. A shared update pins all currently active profiles so
-old planning results keep their original inputs. **Use selected in project**
-explicitly adopts a revision and clears generated predictions for recalculation.
-A project snapshot can be deliberately edited and saved as a local material.
+old planning results keep their original inputs. Choose the material or revision in the Plan tab when changing a project.
+A newer database revision of the same material appears as a separate choice,
+for example `Alloy [Shared r2]`, while the loaded snapshot remains selected.
+Changing the Plan material clears generated predictions through the existing
+Plan controls. Save the project again to retain that selection.
+The Material Manager changes the database without changing the material selected
+for the current project. Use the Plan material selector for project changes.
 
 ## Repository setup
 
@@ -99,3 +103,4 @@ material was published, and no real token was used. The actual repository/token
 permissions and Windows Credential Manager persistence require a controlled
 administrator acceptance test. Linux supports local operations and session-only
 publishing; remembered credentials intentionally have no Linux storage fallback.
+

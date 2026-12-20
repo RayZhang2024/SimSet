@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox
+from PyQt5.QtWidgets import QApplication, QDialog, QMessageBox, QTableWidget, QPushButton
 from diffraction.acquisition import AcquisitionObservation, fit_material_acquisition_profile
 from diffraction.material_library import (MaterialRecord, MaterialLibrary, LibraryError,
     PublishConflict, RepositoryConfig, GitHubMaterials, CredentialStore, atomic_json, checked_profile)
@@ -215,14 +215,55 @@ class MaterialManagerTests(unittest.TestCase):
         self.assertNotIn(self.record.id,self.library.personal)
         self.assertIn(self.record.id,self.library.shared)
 
-    def test_update_pins_active_profiles_and_adoption_is_explicit(self):
+    def test_database_edit_preserves_selected_planning_snapshot_and_results(self):
+        self.window.clear_prediction_generated_values=Mock()
+        self.window.save_local_material(profile(exposure=30), 'Alloy', self.record, select_for_plan=False)
+        self.assertEqual(self.library.personal[self.record.id].profile.observations[0].exposure_uamp,30)
+        self.assertEqual(self.window.count_time_material.currentText(),'Alloy')
+        self.assertEqual(self.window.custom_acquisition_profiles['Alloy'].observations[0].exposure_uamp,10)
+        self.window.clear_prediction_generated_values.assert_not_called()
+
+    def test_manager_edit_uses_existing_editor_without_changing_project(self):
+        manager=MaterialManager(self.window,credentials=Mock(),client_factory=Mock())
+        self.addCleanup(manager.close);self.select(manager,'Local')
+        self.window.show_error=Mock();self.window.clear_prediction_generated_values=Mock()
+        def edit(dialog):
+            table=dialog.findChild(QTableWidget,'calibrationMeasurements')
+            table.item(0,3).setText('30')
+            next(b for b in dialog.findChildren(QPushButton) if b.text()=='Save Material').click()
+            self.assertEqual(float(table.item(0,3).text()),30)
+            return QDialog.Rejected
+        with patch.object(QDialog,'exec_',edit):manager.edit()
+        self.window.show_error.assert_not_called()
+        self.window.clear_prediction_generated_values.assert_not_called()
+        self.assertEqual(self.window.count_time_material.currentText(),'Alloy')
+        self.assertEqual(self.library.personal[self.record.id].profile.observations[0].exposure_uamp,30)
+        self.assertEqual(self.window.custom_acquisition_profiles['Alloy'].observations[0].exposure_uamp,10)
+        self.assertNotIn('Project snapshot',[kind for kind,_,_ in manager.rows])
+
+    def test_update_preserves_project_and_plan_selects_new_revision_then_resaves(self):
         shared=replace(self.record,revision=2,profile=profile(exposure=20),base_sha='b'*40)
         client=Mock();client.download.return_value=[shared]
         manager=MaterialManager(self.window,credentials=Mock(),client_factory=lambda c:client);self.addCleanup(manager.close)
+        path=Path(self.temp.name)/'original.simsetup'
+        self.window.save_project(path);self.window.load_project(path)
+        self.window.clear_prediction_generated_values=Mock()
         manager.update_library();self.wait(manager)
+        self.window.clear_prediction_generated_values.assert_not_called()
         self.assertEqual(self.window.custom_acquisition_profiles['Alloy'].observations[0].exposure_uamp,10)
-        self.select(manager,'Shared')
-        with patch.object(QMessageBox,'question',return_value=QMessageBox.Yes):manager.adopt()
-        self.assertEqual(self.window.custom_acquisition_profiles['Alloy'].observations[0].exposure_uamp,20)
+        self.assertFalse(any(b.text() == 'Use selected in project' for b in manager.settings_buttons))
+        self.assertFalse(hasattr(manager,'adopt'))
+        self.assertNotIn('Project snapshot',[kind for kind,_,_ in manager.rows])
+        newer=next(name for name,record in self.window.material_origins.items()
+                   if record.revision==2 and record.id==self.record.id)
+        self.window.count_time_material_proxy.setCurrentText(newer)
+        self.assertEqual(self.window.count_time_material.currentText(),newer)
+        self.assertEqual(self.window.custom_acquisition_profiles[newer].observations[0].exposure_uamp,20)
+        path=Path(self.temp.name)/'changed.simsetup'
+        self.window.save_project(path)
+        self.window.load_project(path)
+        self.assertEqual(self.window.count_time_material.currentText(),newer)
+        self.assertEqual(self.window.custom_acquisition_profiles[newer].observations[0].exposure_uamp,20)
 
 if __name__=='__main__':unittest.main()
+

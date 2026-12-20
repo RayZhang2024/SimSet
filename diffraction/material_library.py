@@ -100,6 +100,10 @@ class MaterialRecord:
         except (KeyError, TypeError, ValueError) as exc:
             raise LibraryError('Invalid material record: ' + str(exc)) from None
 
+def material_record_key(record):
+    return (record.id, record.revision, json.dumps(record.profile.to_dict(), sort_keys=True))
+
+
 class MaterialLibrary:
     def __init__(self, personal_path):
         self.path = Path(personal_path)
@@ -177,8 +181,25 @@ class MaterialLibrary:
                 key += ' [' + record.id[:8] + ']'
             profiles[key] = replace(record.profile, name=key)
             origins[key] = record
+        for identifier, shared in self.shared.items():
+            local = self.personal.get(identifier)
+            if local is not None and material_record_key(local) != material_record_key(shared):
+                key = f'{shared.profile.name} [Shared r{shared.revision}]'
+                if key in origins and material_record_key(origins[key]) != material_record_key(shared):
+                    key += ' [' + shared.id[:8] + ']'
+                profiles[key] = replace(shared.profile, name=key)
+                origins[key] = shared
         for record in project:
-            key = (project_names or {}).get(record.id, record.profile.name)
+            key = (project_names or {}).get(material_record_key(record),
+                        (project_names or {}).get(record.id, record.profile.name))
+            current = origins.get(key)
+            if current is not None and material_record_key(current) != material_record_key(record):
+                kind = 'Local' if current.id in self.personal and self.personal[current.id] == current else 'Shared'
+                alternative = f'{current.profile.name} [{kind} r{current.revision}]'
+                if alternative in origins and material_record_key(origins[alternative]) != material_record_key(current):
+                    alternative += ' [' + current.id[:8] + ']'
+                profiles[alternative] = replace(current.profile, name=alternative)
+                origins[alternative] = current
             profiles[key] = replace(record.profile, name=key)
             origins[key] = record
         return profiles, origins
@@ -336,3 +357,4 @@ class GitHubMaterials:
             return replace(record, base_sha=sha)
         except (KeyError, TypeError, ValueError):
             raise LibraryError('Publication response was incomplete. Update library to verify before retrying.') from None
+

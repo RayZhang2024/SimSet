@@ -5733,10 +5733,20 @@ class MainWindow(QMainWindow):
         # Only explicit local edits persist. Shared and project profiles are separate.
         self.material_library.write_personal()
 
-    def save_local_material(self, profile, previous_name=None, origin=None):
+    def pin_planning_materials(self):
+        from diffraction.material_library import MaterialRecord, material_record_key
+        records = {name: self.material_origins.get(name) or MaterialRecord.local(profile)
+                   for name, profile in self.custom_acquisition_profiles.items()}
+        self.project_material_records = list({material_record_key(r): r for r in records.values()}.values())
+        self.project_material_names = {material_record_key(r): name for name, r in records.items()}
+
+    def save_local_material(self, profile, previous_name=None, origin=None, select_for_plan=True):
         from dataclasses import replace
         from diffraction.material_library import MaterialRecord, LibraryError, checked_profile
         checked_profile(profile.to_dict())
+        planning_selection = self.count_time_material.currentText()
+        if not select_for_plan:
+            self.pin_planning_materials()
         origin = origin or self.material_origins.get(previous_name)
         if origin is None:
             origin = next((r for r in self.material_library.personal.values() if r.profile.name == previous_name), None)
@@ -5755,11 +5765,12 @@ class MainWindow(QMainWindow):
         except Exception:
             self.material_library.personal = old
             raise
-        self.project_material_records = [r for r in self.project_material_records
-                                         if r.id != record.id and r.profile.name != previous_name]
+        if select_for_plan:
+            self.project_material_records = [r for r in self.project_material_records
+                                             if r.id != record.id and r.profile.name != previous_name]
         self._refresh_material_profiles()
-        self.refresh_count_time_material_items(profile.name)
-        if hasattr(self, 'prediction_table'):
+        self.refresh_count_time_material_items(profile.name if select_for_plan else planning_selection)
+        if select_for_plan and hasattr(self, 'prediction_table'):
             self.clear_prediction_generated_values()
         return record
 
@@ -5783,7 +5794,7 @@ class MainWindow(QMainWindow):
                 combo.setCurrentText(selected)
             combo.blockSignals(previous_state)
 
-    def open_material_acquisition_calibration_dialog(self, initial_record=None) -> None:
+    def open_material_acquisition_calibration_dialog(self, initial_record=None, *, database_only=False, new_material=False, initial_name=None) -> None:
         dialog = QDialog(self)
         dialog.setWindowTitle("Manage Material Acquisition Calibrations")
         dialog.setModal(True)
@@ -5816,7 +5827,9 @@ class MainWindow(QMainWindow):
         content_splitter.setStretchFactor(1, 1)
         content_splitter.setSizes([640, 540])
 
-        current_name = initial_record.profile.name if initial_record else self.count_time_material.currentText()
+        planning_selection = self.count_time_material.currentText()
+        current_name = ('' if new_material else initial_record.profile.name if initial_record else
+                        initial_name if initial_name is not None else planning_selection)
         current_profile = initial_record.profile if initial_record else self.custom_acquisition_profiles.get(current_name)
         editor_origin = {"value": initial_record or self.material_origins.get(current_name)}
         loaded_custom_name: dict[str, Optional[str]] = {
@@ -6026,7 +6039,7 @@ class MainWindow(QMainWindow):
                 previous_name = loaded_custom_name["value"]
                 if profile.name in self.custom_acquisition_profiles and profile.name != previous_name:
                     raise ValueError("A calibrated material with this name already exists. Select it to edit it.")
-                record = self.save_local_material(profile, previous_name, editor_origin["value"])
+                record = self.save_local_material(profile, previous_name, editor_origin["value"], select_for_plan=not database_only)
                 editor_origin["value"] = record
                 populate_profile_selector("custom", profile.name)
                 load_selected_profile()
@@ -6127,10 +6140,13 @@ class MainWindow(QMainWindow):
                 return
             set_calibration_editable(True)
             if kind == "custom":
-                profile = (initial_record.profile if initial_record and name == initial_record.profile.name
+                profile = (editor_origin["value"].profile if database_only and editor_origin["value"] is not None
+                           and editor_origin["value"].profile.name == name else
+                           initial_record.profile if initial_record and name == initial_record.profile.name
                            and editor_origin["value"] is initial_record else self.custom_acquisition_profiles[str(name)])
-                editor_origin["value"] = (initial_record if initial_record and profile is initial_record.profile
-                                           else self.material_origins.get(str(name)))
+                if not (database_only and editor_origin["value"] is not None and profile is editor_origin["value"].profile):
+                    editor_origin["value"] = (initial_record if initial_record and profile is initial_record.profile
+                                               else self.material_origins.get(str(name)))
                 loaded_custom_name["value"] = profile.name
                 selected_origin = editor_origin["value"]
                 delete_button.setEnabled(selected_origin is not None and
@@ -6176,10 +6192,12 @@ class MainWindow(QMainWindow):
             if origin is None or origin.id not in self.material_library.personal:
                 self.show_error("Delete material", "Only local materials can be deleted. Use Material Manager to discard a local modification.")
                 return
+            if database_only:
+                self.pin_planning_materials()
             self.material_library.discard_local(origin.id)
             self._refresh_material_profiles()
-            selected_name = self.count_time_material.currentText()
-            if selected_name == name:
+            selected_name = planning_selection if database_only else self.count_time_material.currentText()
+            if selected_name == name and not database_only:
                 selected_name = next(iter(RIETVELD_COUNT_TIME_LAWS))
             self.refresh_count_time_material_items(selected_name)
             populate_profile_selector()
@@ -8408,13 +8426,13 @@ class MainWindow(QMainWindow):
             )
         self.sync_manual_rotation_spin_boxes_from_matrix()
 
-        from diffraction.material_library import MaterialRecord
+        from diffraction.material_library import MaterialRecord, material_record_key
         if "material_records" in payload:
             self.project_material_records = [MaterialRecord.from_dict(item) for item in payload["material_records"]]
         else:
             self.project_material_records = [MaterialRecord.local(MaterialAcquisitionProfile.from_dict(item))
                                              for item in payload.get("acquisition_profiles", [])]
-        self.project_material_names = {item['id']: item.get('selection_name', item['profile']['name'])
+        self.project_material_names = {material_record_key(MaterialRecord.from_dict(item)): item.get('selection_name', item['profile']['name'])
                                        for item in payload.get('material_records', [])}
         self._refresh_material_profiles()
         self.refresh_count_time_material_items()
@@ -11005,3 +11023,4 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

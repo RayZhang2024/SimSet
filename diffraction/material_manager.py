@@ -88,7 +88,7 @@ class MaterialManager(QDialog):
         layout.addLayout(actions)
         settings = QHBoxLayout()
         for label, slot in [('Repository settings…', self.settings), ('Forget saved token', self.forget),
-                            ('Compare / resolve…', self.compare), ('Use selected in project', self.adopt)]:
+                            ('Compare / resolve…', self.compare)]:
             button = QPushButton(label)
             button.clicked.connect(slot)
             settings.addWidget(button)
@@ -101,8 +101,7 @@ class MaterialManager(QDialog):
 
     def refresh(self):
         self.rows = [('Built-in', None, name) for name in self.window.material_builtin_names()]
-        for kind, records in [('Shared', self.library.shared.values()), ('Local', self.library.personal.values()),
-                              ('Project snapshot', self.window.project_material_records)]:
+        for kind, records in [('Shared', self.library.shared.values()), ('Local', self.library.personal.values())]:
             self.rows += [(kind, r, r.profile.name) for r in records]
         self.table.setRowCount(len(self.rows))
         name_ids = {}
@@ -115,8 +114,6 @@ class MaterialManager(QDialog):
                 remote = self.library.shared.get(record.id)
                 if len(name_ids[name.casefold()]) > 1:
                     status = 'Name conflict — different identifiers'
-                elif kind == 'Project snapshot':
-                    status = 'Pinned to project; use selected to change'
                 elif kind == 'Shared':
                     status = 'Cached approved revision'
                 elif remote is None:
@@ -148,20 +145,15 @@ class MaterialManager(QDialog):
             f'ID {record.id} · Bank calibrations {record.profile.available_banks} · Published {record.published_at or "not yet"}')
 
     def add(self):
-        index = self.window.count_time_material.currentIndex()
-        self.window.count_time_material.setCurrentIndex(-1)
-        self.window.open_material_acquisition_calibration_dialog()
-        if self.window.count_time_material.currentIndex() < 0:
-            self.window.count_time_material.setCurrentIndex(index)
+        self.window.open_material_acquisition_calibration_dialog(database_only=True, new_material=True)
         self.refresh()
 
     def edit(self):
         kind, record, name = self.selected()
         if kind is None:
             return
-        if record is None:
-            self.window.count_time_material.setCurrentText(name)
-        self.window.open_material_acquisition_calibration_dialog(initial_record=record)
+        self.window.open_material_acquisition_calibration_dialog(initial_record=record,
+            database_only=True, initial_name=name)
         self.window._refresh_material_profiles()
         self.refresh()
 
@@ -171,6 +163,7 @@ class MaterialManager(QDialog):
             'Remove this personal copy? The cached shared revision and project snapshots are retained.') != QMessageBox.Yes:
             return
         try:
+            self.window.pin_planning_materials()
             self.library.discard_local(record.id)
             self.window._refresh_material_profiles()
             self.window.refresh_count_time_material_items()
@@ -209,6 +202,7 @@ class MaterialManager(QDialog):
                     return
                 atomic_json(self.library.config_path, config.to_dict())
                 if changed:
+                    self.window.pin_planning_materials()
                     self.library.install_shared([])
                     self.window._refresh_material_profiles()
                     self.window.refresh_count_time_material_items()
@@ -261,14 +255,12 @@ class MaterialManager(QDialog):
         except LibraryError as exc:
             self.message.setText(str(exc))
             return
-        current_records = dict(self.window.material_origins)
+        self.window.pin_planning_materials()
         def install(records):
             self.library.install_shared(records)
-            self.window.project_material_records = list({r.id: r for r in current_records.values()}.values())
-            self.window.project_material_names = {record.id: name for name, record in current_records.items()}
             self.window._refresh_material_profiles()
             self.window.refresh_count_time_material_items()
-            self.message.setText('Shared library updated. Local edits and the current project selection are retained. Use selected in project to adopt a revision.')
+            self.message.setText('Shared library updated. Local edits and the current project selection are retained. Select the desired material revision in Plan.')
         self.run_job(client.download, install)
 
     def publish(self):
@@ -309,6 +301,7 @@ class MaterialManager(QDialog):
                     self.credentials.set(config.repository, token)
                 except LibraryError as exc:
                     message += ' ' + str(exc)
+            self.window.pin_planning_materials()
             records = dict(self.library.shared)
             records[result.id] = result
             self.library.install_shared(list(records.values()))
@@ -340,30 +333,14 @@ class MaterialManager(QDialog):
         cancel.clicked.connect(dialog.reject)
         if dialog.exec_() == QDialog.Accepted:
             try:
+                self.window.pin_planning_materials()
                 self.library.save_local(record.profile, replace(remote, profile=record.profile))
                 self.window._refresh_material_profiles()
+                self.window.refresh_count_time_material_items()
                 self.refresh()
                 self.message.setText('Local changes rebased. Select the local row and Publish to submit them.')
             except LibraryError as exc:
                 self.message.setText(str(exc))
-
-    def adopt(self):
-        kind, record, name = self.selected()
-        if kind is None:
-            return
-        if QMessageBox.question(self, 'Use material revision',
-            'Use this material for the project and clear generated predictions for recalculation?') != QMessageBox.Yes:
-            return
-        self.window.project_material_records = [r for r in self.window.project_material_records
-            if record is None or (r.id != record.id and r.profile.name != record.profile.name)]
-        if record:
-            self.window.project_material_records.append(record)
-            self.window.project_material_names[record.id] = name
-        self.window._refresh_material_profiles()
-        self.window.refresh_count_time_material_items(name)
-        self.window.clear_prediction_generated_values()
-        self.message.setText('Material selected. Regenerate predictions to recalculate.')
-        self.refresh()
 
     def reject(self):
         if self._task is None:
@@ -374,3 +351,4 @@ class MaterialManager(QDialog):
             event.ignore()
         else:
             super().closeEvent(event)
+
