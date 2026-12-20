@@ -5895,6 +5895,12 @@ class MainWindow(QMainWindow):
             field = QLineEdit()
             field.setObjectName("materialInfo_" + key)
             field.setMinimumWidth(85)
+            if key in ("alloy_name", "manufacturing", "heat_treatment"):
+                field.setPlaceholderText({
+                    "alloy_name": "e.g. IN718",
+                    "manufacturing": "e.g. LPBF",
+                    "heat_treatment": "e.g. Solution annealed and aged",
+                }[key])
             if key.endswith("_date"):
                 field.setPlaceholderText("YYYY-MM-DD")
             field.setReadOnly(key == "edited_date")
