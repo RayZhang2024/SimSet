@@ -5871,8 +5871,11 @@ class MainWindow(QMainWindow):
         for bank, field in supplied_mu_edits.items():
             field.setObjectName(f"bank{bank}Mu")
             field.setPlaceholderText("Optional for a single path length")
-        form.addRow("Material name", material_edit)
-        form.addRow("Detector/bank basis", bank_combo)
+        material_row = QHBoxLayout()
+        material_row.addWidget(material_edit, stretch=1)
+        material_row.addWidget(QLabel("Detector/bank basis"))
+        material_row.addWidget(bank_combo)
+        form.addRow("Material name", material_row)
         # Keep legacy calibration settings intact without exposing extra inputs.
         metric_edit.setObjectName("materialUncertaintyMetric")
         exposure_unit_edit.setObjectName("materialExposureUnit")
@@ -5931,9 +5934,6 @@ class MainWindow(QMainWindow):
             setting_fields[key] = field
             settings_layout.addWidget(QLabel(label), index // 2, (index % 2) * 2)
             settings_layout.addWidget(field, index // 2, (index % 2) * 2 + 1)
-        settings_note = QLabel("Recorded settings do not affect fitting. Mixed legacy values are preserved; replace or clear a mixed field to apply one setting to every measurement.")
-        settings_note.setWordWrap(True)
-        settings_layout.addWidget(settings_note, 2, 0, 1, 4)
 
         measurements_group = QGroupBox("Calibration Measurements")
         measurements_layout = QVBoxLayout(measurements_group)
