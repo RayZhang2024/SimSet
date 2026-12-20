@@ -5934,7 +5934,6 @@ class MainWindow(QMainWindow):
         settings_note = QLabel("Recorded settings do not affect fitting. Mixed legacy values are preserved; replace or clear a mixed field to apply one setting to every measurement.")
         settings_note.setWordWrap(True)
         settings_layout.addWidget(settings_note, 2, 0, 1, 4)
-        left_layout.addWidget(settings_group)
 
         measurements_group = QGroupBox("Calibration Measurements")
         measurements_layout = QVBoxLayout(measurements_group)
@@ -5956,6 +5955,7 @@ class MainWindow(QMainWindow):
         table.setMinimumHeight(210)
         measurements_layout.addWidget(table)
         left_layout.addWidget(measurements_group, stretch=1)
+        left_layout.addWidget(settings_group)
 
         fit_axes = None
         residual_axes = None
