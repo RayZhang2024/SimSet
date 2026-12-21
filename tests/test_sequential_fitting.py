@@ -1,4 +1,5 @@
 from dataclasses import replace
+import os
 from pathlib import Path
 import unittest
 
@@ -32,6 +33,30 @@ def record(req, rwp):
 
 
 class SequentialFittingTests(unittest.TestCase):
+    def test_settings_dialog_uses_defaults_and_retains_explicit_changes(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PyQt5.QtWidgets import QApplication
+        from diffraction.tab import DiffractionTab, FittingSettingsDialog
+        app = QApplication.instance() or QApplication([])
+        type(self).app = app
+        tab = DiffractionTab()
+        self.addCleanup(tab.close)
+        dialog = FittingSettingsDialog(tab)
+        self.addCleanup(dialog.close)
+        self.assertEqual(dialog.background_order_spin.value(), 3)
+        self.assertTrue(dialog.use_uncertainties_check.isChecked())
+        self.assertTrue(dialog.sequential_check.isChecked())
+        dialog.background_order_spin.setValue(1)
+        dialog.use_uncertainties_check.setChecked(False)
+        dialog.sequential_check.setChecked(False)
+        dialog.apply_settings()
+        reopened = FittingSettingsDialog(tab)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.background_order_spin.value(), 1)
+        self.assertFalse(reopened.use_uncertainties_check.isChecked())
+        self.assertFalse(reopened.sequential_check.isChecked())
+        app.processEvents()
+
     def test_pawley_reuses_lattice_and_shape_on_next_spectrum(self):
         phase = PhaseModel(1, 'Cubic', 4, 4, 4, 90, 90, 90, 'F m -3 m')
         settings = FittingSettings(fit_scope=FIT_SCOPE_PATTERN, pattern_profile_key=PROFILE_PSEUDO_VOIGT,
@@ -110,7 +135,9 @@ class SequentialFittingTests(unittest.TestCase):
         self.assertEqual(run_with_seed(req, record(req, 3), attempt, lambda: True)[0], 'cancelled')
         self.assertEqual(len(calls), 1)
         self.assertNotEqual(compatibility_key(req), compatibility_key(request(2)))
-        self.assertFalse(FittingSettings().batch_sequential_initialisation)
+        self.assertTrue(FittingSettings().batch_sequential_initialisation)
+        self.assertTrue(FittingSettings().use_uncertainties)
+        self.assertEqual(FittingSettings().polynomial_order, 3)
 
 
 if __name__ == '__main__':
