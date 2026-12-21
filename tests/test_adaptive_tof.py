@@ -18,9 +18,9 @@ from diffraction.raw_workflow import (
 def spectrum(high):
     return FocusedSpectrum(
         Path("synthetic.nxs"),
-        np.array([10000., 16000., 30000., high, high + 5000.]),
-        np.array([1., 2., 3., 4., np.nan]),
-        e=np.array([1., 1., 1., 1., np.nan]),
+        np.array([10000., 16000., 22000., 30000., high, high + 5000.]),
+        np.array([1., 2., 3., 4., 5., np.nan]),
+        e=np.array([1., 1., 1., 1., 1., np.nan]),
         metadata={"target_geometric_difc": 18000., "pixel_geometric_difc_by_spectrum": {"1": 18000.}},
     )
 
@@ -33,7 +33,8 @@ class AdaptiveTofTests(unittest.TestCase):
     def test_custom_and_invalid_limits(self):
         self.assertEqual(resolve_ceo2_tof_range(spectrum(59000), 20000., 70000.), (20000., 59000.))
         self.assertEqual(resolve_ceo2_tof_range(spectrum(59000), 20000., 40000.), (20000., 40000.))
-        for low, high in [(30000., 20000.), (float("nan"), 40000.), (60000., 70000.), (20000., float("inf"))]:
+        for low, high in [(30000., 20000.), (float("nan"), 40000.), (60000., 70000.),
+                          (20000., float("inf")), (23000., 25000.)]:
             with self.subTest(low=low, high=high), self.assertRaises(ValueError):
                 resolve_ceo2_tof_range(spectrum(59000), low, high)
 
