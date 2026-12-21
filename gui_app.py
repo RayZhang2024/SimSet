@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
+from datetime import date
 import csv
 import io
 import json
@@ -31,6 +33,7 @@ from PyQt5.QtWidgets import (
     QFormLayout,
     QFrame,
     QGroupBox,
+    QGridLayout,
     QHeaderView,
     QHBoxLayout,
     QLabel,
@@ -202,8 +205,7 @@ MESH_FILE_FILTER = "Mesh/CAD files (*.stl *.sat *.ply *.obj *.off *.glb *.gltf);
 MICROSTRAIN_SCALE = 1_000_000.0
 DEFAULT_UI_FONT_POINT_SIZE = 7.0
 MIN_UI_FONT_POINT_SIZE = 3.0
-PLACEMENT_FORM_LABEL_WIDTH = 140
-PLACEMENT_FORM_FIELD_WIDTH = 80
+PLACEMENT_FORM_FIELD_WIDTH = 120
 
 RIETVELD_COUNT_TIME_LAWS = {
     "Al": np.array([0.8, 0.9, 1.1, 1.2], dtype=float),
@@ -324,6 +326,26 @@ class NoWheelComboBox(QComboBox):
 
     def wheelEvent(self, event) -> None:
         event.ignore()
+
+
+class PlanningMaterialComboBox(NoWheelComboBox):
+    """Keep the form responsive while making long material names accessible."""
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(16)
+        self.currentTextChanged.connect(self.setToolTip)
+        self.view().setTextElideMode(Qt.ElideNone)
+        self.view().setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.view().setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+
+    def showPopup(self) -> None:
+        metrics = QFontMetrics(self.font())
+        longest = max((metrics.horizontalAdvance(self.itemText(i)) for i in range(self.count())), default=0)
+        screen = self.screen() or QApplication.primaryScreen()
+        limit = screen.availableGeometry().width() - 24 if screen is not None else 1000
+        self.view().setMinimumWidth(min(max(self.width(), longest + 48), max(120, limit)))
+        super().showPopup()
 
 
 def make_spin_box(value: float, minimum: float, maximum: float, step: float = 1.0) -> QDoubleSpinBox:
@@ -1282,13 +1304,14 @@ def compute_incoming_beam_path_to_point(
     return path_length
 
 
-def enginx_rietveld_count_time_minutes(path_length_mm: float, gauge_volume_mm3: float, material: str) -> float:
-    if material not in RIETVELD_COUNT_TIME_LAWS:
+def enginx_rietveld_count_time_minutes(path_length_mm: float, gauge_volume_mm3: float, material: str, *, reference_laws=None) -> float:
+    laws = RIETVELD_COUNT_TIME_LAWS if reference_laws is None else reference_laws
+    if material not in laws:
         raise KeyError(f"Unsupported ENGIN-X count-time material: {material}")
     if gauge_volume_mm3 <= 0.0:
         raise ValueError("Gauge volume must be positive.")
 
-    count_times = RIETVELD_COUNT_TIME_LAWS[material]
+    count_times = laws[material]
     reference_paths = COUNT_TIME_REFERENCE_PATHS_MM
     mu = float(np.log(count_times[3] / count_times[2]) / (reference_paths[3] - reference_paths[2]))
     reference_time = float(count_times[2])
@@ -4505,7 +4528,7 @@ class MainWindow(QMainWindow):
         controls_layout.addWidget(self._build_manual_placement_group())
         controls_layout.addWidget(self._build_pose_group())
         controls_layout.addStretch(1)
-        controls_container.setMinimumWidth(PLACEMENT_FORM_LABEL_WIDTH + PLACEMENT_FORM_FIELD_WIDTH + 48)
+        controls_container.setMinimumWidth(280)
         self.controls_scroll = QScrollArea()
         self.controls_scroll.setWidgetResizable(True)
         self.controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -4596,19 +4619,19 @@ class MainWindow(QMainWindow):
 
     def _placement_form_label(self, text: str = "") -> QLabel:
         label = QLabel(text)
-        label.setMinimumWidth(PLACEMENT_FORM_LABEL_WIDTH)
-        label.setMaximumWidth(PLACEMENT_FORM_LABEL_WIDTH)
-        label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         return label
 
     def _set_placement_field_width(self, *widgets: QWidget) -> None:
         for widget in widgets:
             widget.setMinimumWidth(PLACEMENT_FORM_FIELD_WIDTH)
-            widget.setMaximumWidth(PLACEMENT_FORM_FIELD_WIDTH)
-            widget.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            widget.setMaximumWidth(16777215)
+            widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
     def _add_placement_form_row(self, layout: QFormLayout, label: str, field: QWidget) -> None:
         self._set_placement_field_width(field)
+        layout.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        layout.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         layout.addRow(self._placement_form_label(label), field)
 
     def _add_placement_form_layout_row(self, layout: QFormLayout, row_layout: QLayout) -> None:
@@ -4962,7 +4985,7 @@ class MainWindow(QMainWindow):
     def _populate_placement_setting_menu(self, menu) -> None:
         self._add_tab_menu_action(menu, "Open Settings", self.open_settings_tab)
         self._add_tab_menu_action(menu, "Instrument Setup", self.open_instrument_setup_dialog)
-        self._add_tab_menu_action(menu, "Manage Materials", self.open_material_acquisition_calibration_dialog)
+        self._add_tab_menu_action(menu, "Manage Materials", self.open_material_manager)
         self._add_tab_menu_action(menu, "Acquisition Estimation", self.open_acquisition_estimation_dialog)
 
     def _populate_placement_view_menu(self, menu) -> None:
@@ -5204,10 +5227,11 @@ class MainWindow(QMainWindow):
             collimator_proxy.addItem(self.collimator.itemText(index))
         collimator_proxy.setCurrentText(self.collimator.currentText())
 
-        material_proxy = NoWheelComboBox()
+        material_proxy = PlanningMaterialComboBox()
         for index in range(self.count_time_material.count()):
             material_proxy.addItem(self.count_time_material.itemText(index))
         material_proxy.setCurrentText(self.count_time_material.currentText())
+        material_proxy.setToolTip(material_proxy.currentText())
         self.count_time_material_proxy = material_proxy
 
         uncertainty_proxy = make_spin_box(
@@ -5254,6 +5278,8 @@ class MainWindow(QMainWindow):
             previous_state = proxy.blockSignals(True)
             proxy.setCurrentText(str(text))
             proxy.blockSignals(previous_state)
+            if isinstance(proxy, PlanningMaterialComboBox):
+                proxy.setToolTip(proxy.currentText())
 
         def sync_target(text: str) -> None:
             previous_state = target.blockSignals(True)
@@ -5594,7 +5620,7 @@ class MainWindow(QMainWindow):
         self.collimator.addItems(["0.5", "1", "2", "3", "4"])
         self.collimator.setCurrentText("4")
         self.count_time_material = NoWheelComboBox()
-        self.count_time_material.addItems(list(RIETVELD_COUNT_TIME_LAWS.keys()) + sorted(self.custom_acquisition_profiles))
+        self.count_time_material.addItems(sorted(self.custom_acquisition_profiles))
         self.target_uncertainty = make_spin_box(100.0, 0.001, 1_000_000_000.0, step=10.0)
         self.target_uncertainty.setDecimals(0)
         self.target_uncertainty.setSuffix(" µε")
@@ -5719,21 +5745,68 @@ class MainWindow(QMainWindow):
         return base_path / "SimSetup" / "acquisition_materials.json"
 
     def load_material_acquisition_library(self) -> None:
-        try:
-            self.custom_acquisition_profiles = load_material_acquisition_profiles(
-                self.material_acquisition_library_path()
-            )
-        except Exception:
-            self.custom_acquisition_profiles = {}
+        from diffraction.material_library import MaterialLibrary
+        self.material_library = MaterialLibrary(self.material_acquisition_library_path())
+        self.project_material_records = []
+        self.project_material_names = {}
+        self.legacy_project_material_laws = {}
+        self._refresh_material_profiles()
+
+    def _refresh_material_profiles(self) -> None:
+        self.custom_acquisition_profiles, self.material_origins = self.material_library.active(
+            self.project_material_records, self.project_material_names)
 
     def save_material_acquisition_library(self) -> None:
-        save_material_acquisition_profiles(
-            self.material_acquisition_library_path(),
-            list(self.custom_acquisition_profiles.values()),
-        )
+        # Only explicit local edits persist. Shared and project profiles are separate.
+        self.material_library.write_personal()
+
+    def pin_planning_materials(self):
+        from diffraction.material_library import MaterialRecord, material_record_key
+        records = {name: self.material_origins.get(name) or MaterialRecord.local(profile)
+                   for name, profile in self.custom_acquisition_profiles.items()}
+        self.project_material_records = list({material_record_key(r): r for r in records.values()}.values())
+        self.project_material_names = {material_record_key(r): name for name, r in records.items()}
+
+    def save_local_material(self, profile, previous_name=None, origin=None, select_for_plan=True):
+        from dataclasses import replace
+        from diffraction.material_library import MaterialRecord, LibraryError, checked_profile
+        checked_profile(profile.to_dict())
+        planning_selection = self.count_time_material.currentText()
+        if not select_for_plan:
+            self.pin_planning_materials()
+        origin = origin or self.material_origins.get(previous_name)
+        if origin is None:
+            origin = next((r for r in self.material_library.personal.values() if r.profile.name == previous_name), None)
+        if origin:
+            record = replace(origin, profile=profile)
+        else:
+            import uuid
+            record = replace(MaterialRecord.local(profile), id=str(uuid.uuid4()))
+        if any(r.id != record.id and r.profile.name.casefold() == profile.name.casefold()
+               for r in self.material_library.personal.values()):
+            raise LibraryError("A different local material already uses this name.")
+        old = self.material_library.personal.copy()
+        self.material_library.personal[record.id] = record
+        try:
+            self.save_material_acquisition_library()
+        except Exception:
+            self.material_library.personal = old
+            raise
+        if select_for_plan:
+            self.project_material_records = [r for r in self.project_material_records
+                                             if r.id != record.id and r.profile.name != previous_name]
+        self._refresh_material_profiles()
+        self.refresh_count_time_material_items(profile.name if select_for_plan else planning_selection)
+        if select_for_plan and hasattr(self, 'prediction_table'):
+            self.clear_prediction_generated_values()
+        return record
+
+    def open_material_manager(self):
+        from diffraction.material_manager import MaterialManager
+        MaterialManager(self).exec_()
 
     def refresh_count_time_material_items(self, selected_material: Optional[str] = None) -> None:
-        names = list(RIETVELD_COUNT_TIME_LAWS.keys()) + sorted(self.custom_acquisition_profiles)
+        names = sorted(set(self.legacy_project_material_laws) | set(self.custom_acquisition_profiles))
         selected = selected_material or self.count_time_material.currentText()
         for combo in (self.count_time_material, self.count_time_material_proxy):
             if combo is None:
@@ -5744,8 +5817,10 @@ class MainWindow(QMainWindow):
             if selected in names:
                 combo.setCurrentText(selected)
             combo.blockSignals(previous_state)
+            if isinstance(combo, PlanningMaterialComboBox):
+                combo.setToolTip(combo.currentText())
 
-    def open_material_acquisition_calibration_dialog(self) -> None:
+    def open_material_acquisition_calibration_dialog(self, initial_record=None, *, database_only=False, new_material=False, initial_name=None) -> None:
         dialog = QDialog(self)
         dialog.setWindowTitle("Manage Material Acquisition Calibrations")
         dialog.setModal(True)
@@ -5767,7 +5842,14 @@ class MainWindow(QMainWindow):
         left_layout = QVBoxLayout(left_panel)
         left_layout.setContentsMargins(0, 0, 6, 0)
         left_layout.setSpacing(8)
-        content_splitter.addWidget(left_panel)
+        left_layout.setSizeConstraint(QLayout.SetMinimumSize)
+        left_scroll = QScrollArea()
+        left_scroll.setObjectName("materialCalibrationScroll")
+        left_scroll.setFrameShape(QFrame.NoFrame)
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setMinimumWidth(480)
+        left_scroll.setWidget(left_panel)
+        content_splitter.addWidget(left_scroll)
 
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
@@ -5778,8 +5860,11 @@ class MainWindow(QMainWindow):
         content_splitter.setStretchFactor(1, 1)
         content_splitter.setSizes([640, 540])
 
-        current_name = self.count_time_material.currentText()
-        current_profile = self.custom_acquisition_profiles.get(current_name)
+        planning_selection = self.count_time_material.currentText()
+        current_name = ('' if new_material else initial_record.profile.name if initial_record else
+                        initial_name if initial_name is not None else planning_selection)
+        current_profile = initial_record.profile if initial_record else self.custom_acquisition_profiles.get(current_name)
+        editor_origin = {"value": initial_record or self.material_origins.get(current_name)}
         loaded_custom_name: dict[str, Optional[str]] = {
             "value": current_profile.name if current_profile is not None else None
         }
@@ -5810,33 +5895,91 @@ class MainWindow(QMainWindow):
         for bank, field in supplied_mu_edits.items():
             field.setObjectName(f"bank{bank}Mu")
             field.setPlaceholderText("Optional for a single path length")
-        form.addRow("Material name", material_edit)
-        form.addRow("Uncertainty metric", metric_edit)
-        form.addRow("Detector/bank basis", bank_combo)
-        form.addRow("Exposure unit", exposure_unit_edit)
-        form.addRow("Bank 1 effective mu (mm^-1)", supplied_mu_edits[1])
-        form.addRow("Bank 2 effective mu (mm^-1)", supplied_mu_edits[2])
+        material_row = QHBoxLayout()
+        material_row.addWidget(material_edit, stretch=1)
+        material_row.addWidget(QLabel("Detector/bank basis"))
+        material_row.addWidget(bank_combo)
+        form.addRow("Material name", material_row)
+        # Keep legacy calibration settings intact without exposing extra inputs.
+        metric_edit.setObjectName("materialUncertaintyMetric")
+        exposure_unit_edit.setObjectName("materialExposureUnit")
+        for field in (metric_edit, exposure_unit_edit, *supplied_mu_edits.values()):
+            field.setParent(profile_group)
+            field.hide()
         profile_layout.addLayout(form)
         left_layout.addWidget(profile_group)
+
+        info_group = QGroupBox("Material Information")
+        info_layout = QGridLayout(info_group)
+        info_layout.setContentsMargins(10, 8, 10, 8)
+        info_layout.setColumnStretch(1, 1)
+        info_layout.setColumnStretch(3, 1)
+        info_fields = {}
+        info_original = {"value": {}}
+        for index, (key, label) in enumerate((
+            ("alloy_name", "Alloy / grade"),
+            ("manufacturing", "Manufacturing"),
+            ("heat_treatment", "Heat treatment"),
+            ("created_by", "Created by"),
+            ("created_date", "Created date"),
+            ("edited_by", "Edited by"),
+            ("edited_date", "Edited date"),
+            ("notes", "Notes (optional)"),
+        )):
+            field = QLineEdit()
+            field.setObjectName("materialInfo_" + key)
+            field.setMinimumWidth(85)
+            if key in ("alloy_name", "manufacturing", "heat_treatment"):
+                field.setPlaceholderText({
+                    "alloy_name": "e.g. IN718",
+                    "manufacturing": "e.g. LPBF",
+                    "heat_treatment": "e.g. Solution annealed and aged",
+                }[key])
+            if key.endswith("_date"):
+                field.setPlaceholderText("YYYY-MM-DD")
+            field.setReadOnly(key == "edited_date")
+            info_fields[key] = field
+            info_layout.addWidget(QLabel(label), index // 2, (index % 2) * 2)
+            info_layout.addWidget(field, index // 2, (index % 2) * 2 + 1)
+        left_layout.addWidget(info_group)
+
+        settings_group = QGroupBox("Calibration Settings (optional, shared by all measurements)")
+        settings_layout = QGridLayout(settings_group)
+        setting_fields = {}
+        mixed_settings = set()
+        mixed_text = "Mixed legacy values"
+        setting_keys = ("slit_distance_mm", "chopper_frequency_hz", "jaw_1_size_mm", "jaw_2_size_mm")
+        for index, (key, label) in enumerate(zip(setting_keys, (
+            "Slit position (mm)", "Chopper frequency (Hz)", "Jaw 1 size (mm)", "Jaw 2 size (mm)"))):
+            field = QLineEdit()
+            field.setObjectName("calibrationSetting_" + key)
+            field.setMinimumWidth(85)
+            field.setPlaceholderText("Optional" if index < 2 else "Opening or width x height")
+            setting_fields[key] = field
+            settings_layout.addWidget(QLabel(label), index // 2, (index % 2) * 2)
+            settings_layout.addWidget(field, index // 2, (index % 2) * 2 + 1)
 
         measurements_group = QGroupBox("Calibration Measurements")
         measurements_layout = QVBoxLayout(measurements_group)
         measurements_layout.setContentsMargins(8, 10, 8, 8)
-        table = QTableWidget(0, 10)
+        table = QTableWidget(0, 6)
         table.setObjectName("calibrationMeasurements")
         table.setHorizontalHeaderLabels(
-            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty", "Bank", "Slit distance\n(mm, optional)", "Chopper frequency\n(Hz, optional)", "Jaw 1 size\n(mm, optional)", "Jaw 2 size\n(mm, optional)"]
+            ["Run / label", "Gauge volume (mm3)", "Path length (mm)", "Exposure (uAmp)", "Fitting uncertainty\n(microstrain)", "Bank"]
         )
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
         table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         table.setAlternatingRowColors(True)
         table.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
-        table.horizontalHeader().setDefaultSectionSize(140)
-        table.setColumnWidth(5, 90)
+        table.horizontalHeader().setDefaultSectionSize(90)
+        table.horizontalHeader().setMinimumSectionSize(60)
+        for column, width in enumerate((85, 90, 85, 85, 115, 65)):
+            table.setColumnWidth(column, width)
         table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        table.setMinimumHeight(120)
+        table.setMinimumHeight(210)
         measurements_layout.addWidget(table)
         left_layout.addWidget(measurements_group, stretch=1)
+        left_layout.addWidget(settings_group)
 
         fit_axes = None
         residual_axes = None
@@ -5872,16 +6015,11 @@ class MainWindow(QMainWindow):
             for column, value in enumerate(values):
                 table.setItem(row, column, QTableWidgetItem("" if value == "" else str(value)))
             set_calibration_bank(table, row, observation.bank if observation is not None else None, bank_combo.currentText())
-            metadata = (
-                observation.slit_distance_mm if observation is not None else None,
-                observation.chopper_frequency_hz if observation is not None else None,
-                observation.jaw_1_size_mm if observation is not None else None,
-                observation.jaw_2_size_mm if observation is not None else None,
-            )
-            for column, value in enumerate(metadata, start=6):
-                item = QTableWidgetItem("" if value is None else str(value))
-                item.setToolTip("Optional record only; not used in fitting or exposure prediction. Jaw sizes can be a single opening or width x height in mm.")
-                table.setItem(row, column, item)
+            legacy = {key: getattr(observation, key) if observation is not None else None for key in setting_keys}
+            table.item(row, 0).setData(Qt.UserRole, legacy)
+            if observation is not None:
+                table.item(row, 0).setToolTip("Legacy recorded settings: " + ", ".join(
+                    f"{key}: {value}" for key, value in legacy.items() if value is not None))
 
 
         if current_profile is None:
@@ -5896,19 +6034,14 @@ class MainWindow(QMainWindow):
         status.setMinimumHeight(62)
         status.setMaximumHeight(88)
         status.setPlainText(
-            "Assign a bank to each run. Each bank needs its own measurements. A single path only predicts that path unless "
-            "effective mu is supplied; two or more distinct path lengths fit mu."
+            "Assign a bank to each run. Each bank needs its own measurements. A single path only predicts that path. Add a distinct path to fit attenuation. Existing "
+            "supplied attenuation values are retained when editing older materials."
         )
         summary_group = QGroupBox("Calibration Summary")
         summary_layout = QVBoxLayout(summary_group)
         summary_layout.setContentsMargins(8, 10, 8, 8)
         summary_layout.addWidget(status)
         left_layout.addWidget(summary_group)
-
-        def optional_record(row, column, numeric=False):
-            item = table.item(row, column)
-            text = item.text().strip() if item is not None else ""
-            return (float(text) if numeric else text) if text else None
 
         def build_profile_from_table() -> MaterialAcquisitionProfile:
             observations = []
@@ -5930,10 +6063,8 @@ class MainWindow(QMainWindow):
                             exposure_uamp=float(texts[3]),
                             uncertainty=float(texts[4]),
                             bank=table.cellWidget(row, 5).currentData(),
-                            slit_distance_mm=optional_record(row, 6, numeric=True),
-                            chopper_frequency_hz=optional_record(row, 7, numeric=True),
-                            jaw_1_size_mm=optional_record(row, 8),
-                            jaw_2_size_mm=optional_record(row, 9),
+                            **{key: (table.item(row, 0).data(Qt.UserRole) or {}).get(key)
+                               for key in mixed_settings if setting_fields[key].text().strip() == mixed_text},
                         )
                     )
                 except ValueError as exc:
@@ -5943,7 +6074,7 @@ class MainWindow(QMainWindow):
                 for bank, field in supplied_mu_edits.items()
                 if bank_combo.currentText() in ("Both banks independently", f"Bank {bank}")
             }
-            return fit_material_acquisition_profile(
+            profile = fit_material_acquisition_profile(
                 material_edit.text(),
                 observations,
                 uncertainty_metric=metric_edit.text(),
@@ -5951,6 +6082,17 @@ class MainWindow(QMainWindow):
                 exposure_unit=exposure_unit_edit.text(),
                 supplied_mu_by_bank=supplied_mus,
             )
+            information = dict(info_original["value"])
+            information.update({key: field.text().strip() for key, field in info_fields.items()})
+            shared = {}
+            for key, field in setting_fields.items():
+                text = field.text().strip()
+                if text and not (key in mixed_settings and text == mixed_text):
+                    shared[key] = float(text) if key in setting_keys[:2] else text
+            normalized = AcquisitionObservation("settings", 0, 1, 1, 1, **shared)
+            shared = {key: getattr(normalized, key) for key in shared}
+            return replace(profile, material_info={key: value for key, value in information.items() if value},
+                           calibration_settings=shared)
 
         def profile_status_text(profile):
             return calibration_status(profile)
@@ -5982,16 +6124,15 @@ class MainWindow(QMainWindow):
         def save_profile() -> None:
             try:
                 profile = build_profile_from_table()
-                if profile.name in RIETVELD_COUNT_TIME_LAWS:
-                    raise ValueError("Choose a new name; built-in reference materials cannot be overwritten.")
+                information = dict(profile.material_info)
+                information.setdefault("created_date", date.today().isoformat())
+                information["edited_date"] = date.today().isoformat()
+                profile = replace(profile, material_info=information)
                 previous_name = loaded_custom_name["value"]
                 if profile.name in self.custom_acquisition_profiles and profile.name != previous_name:
                     raise ValueError("A calibrated material with this name already exists. Select it to edit it.")
-                if previous_name is not None and previous_name != profile.name:
-                    del self.custom_acquisition_profiles[previous_name]
-                self.custom_acquisition_profiles[profile.name] = profile
-                self.save_material_acquisition_library()
-                self.refresh_count_time_material_items(profile.name)
+                record = self.save_local_material(profile, previous_name, editor_origin["value"], select_for_plan=not database_only)
+                editor_origin["value"] = record
                 populate_profile_selector("custom", profile.name)
                 load_selected_profile()
                 self.statusBar().showMessage(f"Saved acquisition calibration for {profile.name}.", 5000)
@@ -6011,24 +6152,20 @@ class MainWindow(QMainWindow):
         measurement_button_row = QHBoxLayout()
         measurement_button_row.addWidget(add_button)
         measurement_button_row.addWidget(remove_button)
-        measurement_button_row.addStretch(1)
         measurements_layout.addLayout(measurement_button_row)
 
-        action_row = QHBoxLayout()
         fit_button = QPushButton("Fit Calibration")
         fit_button.clicked.connect(fit_preview)
         save_button = QPushButton("Save Material")
         save_button.clicked.connect(save_profile)
-        delete_button = QPushButton("Delete Material")
         close_button = QPushButton("Close")
         close_button.clicked.connect(dialog.reject)
-        for button in (fit_button, save_button, delete_button, close_button):
-            action_row.addWidget(button)
-        action_row.addStretch(1)
-        left_layout.addLayout(action_row)
+        for button in (fit_button, save_button, close_button):
+            measurement_button_row.addWidget(button)
+        measurement_button_row.addStretch(1)
 
         def set_calibration_editable(editable: bool) -> None:
-            for widget in (material_edit, metric_edit, bank_combo, exposure_unit_edit, *supplied_mu_edits.values(), table):
+            for widget in (material_edit, metric_edit, bank_combo, exposure_unit_edit, *supplied_mu_edits.values(), *info_fields.values(), *setting_fields.values(), table):
                 widget.setEnabled(editable)
             for button in (add_button, remove_button, fit_button, save_button):
                 button.setEnabled(editable)
@@ -6036,6 +6173,12 @@ class MainWindow(QMainWindow):
         def clear_calibration_inputs() -> None:
             table.setRowCount(0)
             material_edit.setText("")
+            info_original["value"] = {}
+            mixed_settings.clear()
+            for field in setting_fields.values():
+                field.clear()
+            for field in info_fields.values():
+                field.clear()
             metric_edit.setText("Microstrain uncertainty")
             bank_combo.setCurrentText("Both banks independently")
             exposure_unit_edit.setText("uAmp")
@@ -6046,8 +6189,6 @@ class MainWindow(QMainWindow):
             previous_state = profile_selector.blockSignals(True)
             profile_selector.clear()
             profile_selector.addItem("New calibrated material...", ("new", None))
-            for name in RIETVELD_COUNT_TIME_LAWS:
-                profile_selector.addItem(f"{name} (built-in reference)", ("builtin", name))
             for name in sorted(self.custom_acquisition_profiles):
                 profile_selector.addItem(f"{name} (calibrated)", ("custom", name))
             target = (selected_kind, selected_name)
@@ -6060,84 +6201,50 @@ class MainWindow(QMainWindow):
         def load_selected_profile() -> None:
             kind, name = profile_selector.currentData() or ("new", None)
             clear_calibration_inputs()
-            if kind == "builtin":
-                loaded_custom_name["value"] = None
-                set_calibration_editable(False)
-                delete_button.setEnabled(False)
-                material_edit.setText(str(name))
-                metric_edit.setText("Reference exposure law; uncertainty not recorded")
-                exposure_unit_edit.setText("Reference exposure")
-                count_times = RIETVELD_COUNT_TIME_LAWS[str(name)]
-                for path_length, exposure in zip(COUNT_TIME_REFERENCE_PATHS_MM, count_times):
-                    row = table.rowCount()
-                    table.insertRow(row)
-                    for column, value in enumerate(
-                        (f"Reference {path_length:g} mm", 64.0, path_length, exposure, "")
-                    ):
-                        item = QTableWidgetItem(str(value))
-                        item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-                        table.setItem(row, column, item)
-                mu = float(
-                    np.log(count_times[3] / count_times[2])
-                    / (COUNT_TIME_REFERENCE_PATHS_MM[3] - COUNT_TIME_REFERENCE_PATHS_MM[2])
-                )
-                status.setPlainText(
-                    f"Built-in reference material (view only)\nEffective mu: {mu:.8g} mm^-1, derived from "
-                    "the 40 mm and 50 mm reference exposures at 64 mm3 gauge volume.\n"
-                    "No fitting-uncertainty calibration records exist for this material. Create a calibrated "
-                    "material to predict against a target uncertainty."
-                )
-                clear_fit_plot("No uncertainty calibration plot for built-in reference material")
-                return
             set_calibration_editable(True)
             if kind == "custom":
-                profile = self.custom_acquisition_profiles[str(name)]
+                profile = (editor_origin["value"].profile if database_only and editor_origin["value"] is not None
+                           and editor_origin["value"].profile.name == name else
+                           initial_record.profile if initial_record and name == initial_record.profile.name
+                           and editor_origin["value"] is initial_record else self.custom_acquisition_profiles[str(name)])
+                if not (database_only and editor_origin["value"] is not None and profile is editor_origin["value"].profile):
+                    editor_origin["value"] = (initial_record if initial_record and profile is initial_record.profile
+                                               else self.material_origins.get(str(name)))
                 loaded_custom_name["value"] = profile.name
-                delete_button.setEnabled(True)
                 material_edit.setText(profile.name)
+                info_original["value"] = dict(profile.material_info)
+                for key, field in info_fields.items():
+                    field.setText(profile.material_info.get(key, ""))
+                for key, field in setting_fields.items():
+                    if key in profile.calibration_settings:
+                        field.setText(str(profile.calibration_settings[key]))
+                    else:
+                        values = {getattr(item, key) for item in profile.observations}
+                        if len(values) > 1:
+                            mixed_settings.add(key)
+                            field.setText(mixed_text)
+                        elif values and next(iter(values)) is not None:
+                            field.setText(str(next(iter(values))))
                 metric_edit.setText(profile.uncertainty_metric)
                 bank_combo.setCurrentText(profile.bank_scope if profile.bank_scope in ("Bank 1", "Bank 2") else "Both banks independently")
                 exposure_unit_edit.setText(profile.exposure_unit)
                 for bank in profile.available_banks:
                     curve = profile.for_bank(bank)
                     if curve.mode == "supplied_mu" and curve.mu_per_mm is not None:
-                        supplied_mu_edits[bank].setText(f"{curve.mu_per_mm:.8g}")
+                        supplied_mu_edits[bank].setText(repr(curve.mu_per_mm))
                 for observation in profile.observations:
                     add_row(observation)
                 status.setPlainText(profile_status_text(profile))
                 plot_profile_fit(profile)
                 return
             loaded_custom_name["value"] = None
-            delete_button.setEnabled(False)
+            editor_origin["value"] = None
             add_row()
             status.setPlainText(
-                "Assign a bank to each run. Each bank needs its own measurements. A single path only predicts that path unless "
-                "effective mu is supplied; two or more distinct path lengths fit mu."
+                "Assign a bank to each run. Each bank needs its own measurements. A single path only predicts that path. Add a distinct path to fit attenuation. Existing "
+                "supplied attenuation values are retained when editing older materials."
             )
             clear_fit_plot("Enter calibration observations, then select Fit Calibration")
-
-        def delete_profile() -> None:
-            name = loaded_custom_name["value"]
-            if name is None:
-                return
-            response = QMessageBox.question(
-                dialog,
-                "Delete material calibration",
-                f"Delete the calibrated material '{name}'?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if response != QMessageBox.Yes:
-                return
-            del self.custom_acquisition_profiles[name]
-            self.save_material_acquisition_library()
-            selected_name = self.count_time_material.currentText()
-            if selected_name == name:
-                selected_name = next(iter(RIETVELD_COUNT_TIME_LAWS))
-            self.refresh_count_time_material_items(selected_name)
-            populate_profile_selector()
-            load_selected_profile()
-            self.statusBar().showMessage(f"Deleted acquisition calibration for {name}.", 5000)
 
         def sync_bank_scope():
             scope = bank_combo.currentText()
@@ -6150,11 +6257,10 @@ class MainWindow(QMainWindow):
 
         bank_combo.currentTextChanged.connect(lambda _text: sync_bank_scope())
         profile_selector.currentIndexChanged.connect(lambda _index: load_selected_profile())
-        delete_button.clicked.connect(delete_profile)
+        if initial_record is not None and current_name not in self.custom_acquisition_profiles:
+            self.custom_acquisition_profiles[current_name] = initial_record.profile
         if current_name in self.custom_acquisition_profiles:
             populate_profile_selector("custom", current_name)
-        elif current_name in RIETVELD_COUNT_TIME_LAWS:
-            populate_profile_selector("builtin", current_name)
         else:
             populate_profile_selector()
         load_selected_profile()
@@ -8112,6 +8218,7 @@ class MainWindow(QMainWindow):
         }
 
     def build_project_payload(self) -> dict:
+        from diffraction.material_library import MaterialRecord
         return {
             "version": PROJECT_ARCHIVE_VERSION,
             "mesh": (
@@ -8154,6 +8261,11 @@ class MainWindow(QMainWindow):
                 "path_sampling_step_deg": self.path_sampling_step(),
                 "time_estimate_divisor": self.time_estimate_divisor.value(),
             },
+            "legacy_reference_materials": self.legacy_project_material_laws,
+            "material_records": [
+                dict((self.material_origins.get(name) or MaterialRecord.local(profile)).to_dict(), selection_name=name)
+                for name, profile in sorted(self.custom_acquisition_profiles.items())
+            ],
             "acquisition_profiles": [
                 profile.to_dict()
                 for profile in sorted(self.custom_acquisition_profiles.values(), key=lambda item: item.name.casefold())
@@ -8354,10 +8466,34 @@ class MainWindow(QMainWindow):
             )
         self.sync_manual_rotation_spin_boxes_from_matrix()
 
-        for profile_payload in payload.get("acquisition_profiles", []):
-            profile = MaterialAcquisitionProfile.from_dict(profile_payload)
-            if profile.name not in RIETVELD_COUNT_TIME_LAWS:
-                self.custom_acquisition_profiles[profile.name] = profile
+        from diffraction.material_library import MaterialRecord, material_record_key
+        if "material_records" in payload:
+            self.project_material_records = [MaterialRecord.from_dict(item) for item in payload["material_records"]]
+        else:
+            self.project_material_records = [MaterialRecord.local(MaterialAcquisitionProfile.from_dict(item))
+                                             for item in payload.get("acquisition_profiles", [])]
+        self.project_material_names = {material_record_key(MaterialRecord.from_dict(item)): item.get('selection_name', item['profile']['name'])
+                                       for item in payload.get('material_records', [])}
+        # Old projects may carry only the name of a historical reference law.
+        # Restore that project's law without exposing built-ins in new projects.
+        saved_laws = payload.get("legacy_reference_materials", {})
+        if not isinstance(saved_laws, dict):
+            raise ValueError("Invalid legacy reference material data.")
+        self.legacy_project_material_laws = {}
+        for name, values in saved_laws.items():
+            numbers = np.asarray(values, dtype=float)
+            if numbers.shape != COUNT_TIME_REFERENCE_PATHS_MM.shape or np.any(~np.isfinite(numbers)) or np.any(numbers <= 0):
+                raise ValueError("Invalid legacy reference exposure law.")
+            self.legacy_project_material_laws[str(name)] = numbers.tolist()
+        legacy_name = setup.get("count_time_material")
+        if ("legacy_reference_materials" not in payload and legacy_name in RIETVELD_COUNT_TIME_LAWS
+                and legacy_name not in {r.profile.name for r in self.project_material_records}):
+            self.legacy_project_material_laws[legacy_name] = list(RIETVELD_COUNT_TIME_LAWS[legacy_name])
+        self._refresh_material_profiles()
+        if legacy_name in self.legacy_project_material_laws and legacy_name in self.custom_acquisition_profiles:
+            legacy_choice = str(legacy_name) + " [Legacy reference]"
+            self.legacy_project_material_laws[legacy_choice] = self.legacy_project_material_laws.pop(legacy_name)
+            setup["count_time_material"] = legacy_choice
         self.refresh_count_time_material_items()
 
         combo_states = [
@@ -8886,6 +9022,8 @@ class MainWindow(QMainWindow):
             )
             count_time_material = self.count_time_material.currentText()
             custom_profile = self.custom_acquisition_profiles.get(count_time_material)
+            if custom_profile is None and count_time_material not in self.legacy_project_material_laws:
+                raise ValueError("Select a calibrated material in Plan. Add or download materials through Manage Materials.")
             target_uncertainty = self.target_uncertainty.value()
             available_banks = custom_profile.available_banks if custom_profile is not None else (1, 2)
             target = self.path_optimisation_target_combo.currentData()
@@ -8932,7 +9070,7 @@ class MainWindow(QMainWindow):
                     else:
                         reused_paths += 1
                     if custom_profile is None:
-                        uamp_values = tuple(enginx_rietveld_count_time_minutes(path, gauge_volume_mm3, count_time_material)
+                        uamp_values = tuple(enginx_rietveld_count_time_minutes(path, gauge_volume_mm3, count_time_material, reference_laws=self.legacy_project_material_laws)
                                             for path in path_values)
                         uamp_errors = ("", "")
                     else:
@@ -10946,3 +11084,5 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+

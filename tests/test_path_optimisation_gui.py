@@ -6,7 +6,7 @@ import numpy as np
 import pyvista as pv
 from PyQt5.QtWidgets import QApplication
 from PyQt5.QtCore import Qt
-from gui_app import MainWindow,stage_local_to_world
+from gui_app import RIETVELD_COUNT_TIME_LAWS,MainWindow,stage_local_to_world
 from prediction_io import PREDICTION_TABLE_HEADERS, PREDICTION_OMEGA_COLUMN as OMEGA, PREDICTION_PATH_COLUMNS as PATHS, PREDICTION_UAMP_COLUMNS as UAMP
 
 class PathOptimisationGuiTests(unittest.TestCase):
@@ -18,6 +18,9 @@ class PathOptimisationGuiTests(unittest.TestCase):
         self.w.current_model_to_stage_transform=lambda:(np.eye(3),np.zeros(3),'manual')
         self.w.show_error=Mock()
         self.w.custom_acquisition_profiles={}
+        # Exercise planning for a legacy project explicitly; new projects no longer have defaults.
+        self.w.legacy_project_material_laws={'Al':RIETVELD_COUNT_TIME_LAWS['Al'].tolist()}
+        self.w.refresh_count_time_material_items('Al')
         self.calls=[]
     def tearDown(self):self.w.close()
     def generate(self,optimise=True,angle=-45):
@@ -32,7 +35,7 @@ class PathOptimisationGuiTests(unittest.TestCase):
             return ({'average_length':required/2},{'average_length':required})
         w._iter_diffraction_bank_states_for_pose=paths
         w.populate_table_rows(w.prediction_table,[(f'G{i}',str(i),'0','0',*(['']*8)) for i in range(4)],w.prediction_table.read_only_columns)
-        with patch('gui_app.enginx_rietveld_count_time_minutes',side_effect=lambda path,*args:path):
+        with patch('gui_app.enginx_rietveld_count_time_minutes',side_effect=lambda path,*args,**kwargs:path):
             w.generate_prediction_outputs()
             for _ in range(500):
                 if w._prediction_job is None:break
@@ -68,7 +71,7 @@ class PathOptimisationGuiTests(unittest.TestCase):
             return ({"average_length": value}, {"average_length": value})
         w._iter_diffraction_bank_states_for_pose = paths
         w.populate_table_rows(w.prediction_table, [("G1", "0", "0", "0", *([""] * 8))], w.prediction_table.read_only_columns)
-        with patch("gui_app.enginx_rietveld_count_time_minutes", side_effect=lambda path,*args: path):
+        with patch("gui_app.enginx_rietveld_count_time_minutes", side_effect=lambda path,*args,**kwargs: path):
             w.generate_prediction_outputs()
             for _ in range(100):
                 if w._prediction_job is None:

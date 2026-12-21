@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -25,15 +25,18 @@ class AcquisitionObservation:
     def __post_init__(self) -> None:
         if self.bank not in (None, 1, 2):
             raise ValueError("Calibration bank must be Bank 1 or Bank 2.")
-        for field, label in (("slit_distance_mm", "Slit distance"), ("chopper_frequency_hz", "Chopper frequency")):
+        # Historical storage key retained for existing projects; position is signed.
+        for field, label in (("slit_distance_mm", "Slit position"), ("chopper_frequency_hz", "Chopper frequency")):
             value = getattr(self, field)
             if value is not None and str(value).strip() == "":
                 object.__setattr__(self, field, None)
                 continue
             if value is not None:
                 number = float(value)
-                if not math.isfinite(number) or number < 0:
-                    raise ValueError(f"{label} must be finite and non-negative when recorded.")
+                if not math.isfinite(number):
+                    raise ValueError(f"{label} must be finite when recorded.")
+                if field == "chopper_frequency_hz" and number < 0:
+                    raise ValueError(f"{label} must be non-negative when recorded.")
                 object.__setattr__(self, field, number)
         for field in ("jaw_1_size_mm", "jaw_2_size_mm"):
             value = getattr(self, field)
@@ -109,6 +112,8 @@ class MaterialAcquisitionProfile:
     rms_log_residual: Optional[float]
     bank_profiles: tuple["MaterialAcquisitionProfile", ...] = ()
     requires_bank_assignment: bool = False
+    material_info: dict[str, str] = field(default_factory=dict)
+    calibration_settings: dict = field(default_factory=dict)
 
     @property
     def available_banks(self) -> tuple[int, ...]:
@@ -194,6 +199,8 @@ class MaterialAcquisitionProfile:
         return {
             "name": self.name,
             "schema_version": 2,
+            "material_info": dict(self.material_info),
+            "calibration_settings": dict(self.calibration_settings),
             "bank_profiles": [profile.to_dict() for profile in self.bank_profiles],
             "requires_bank_assignment": self.requires_bank_assignment,
             "uncertainty_metric": self.uncertainty_metric,
@@ -208,6 +215,18 @@ class MaterialAcquisitionProfile:
 
     @classmethod
     def from_dict(cls, payload: dict) -> "MaterialAcquisitionProfile":
+        material_info = payload.get("material_info", {})
+        if not isinstance(material_info, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in material_info.items()
+        ):
+            raise ValueError("Material information must contain text fields.")
+        settings = payload.get("calibration_settings", {})
+        keys = ("slit_distance_mm", "chopper_frequency_hz", "jaw_1_size_mm", "jaw_2_size_mm")
+        if not isinstance(settings, dict) or any(key not in keys for key in settings):
+            raise ValueError("Unsupported shared calibration settings.")
+        normalized = AcquisitionObservation("settings", 0, 1, 1, 1, **settings)
+        settings = {key: getattr(normalized, key) for key in keys if getattr(normalized, key) is not None}
         observations = tuple(
             AcquisitionObservation.from_dict(item) for item in payload.get("observations", [])
         )
@@ -222,6 +241,8 @@ class MaterialAcquisitionProfile:
         if not legacy and scope == "Both banks independently" and not children:
             needs_assignment = True
         return cls(
+            material_info=dict(material_info),
+            calibration_settings=settings,
             bank_profiles=children,
             requires_bank_assignment=needs_assignment,
             name=str(payload["name"]).strip(),
