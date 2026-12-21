@@ -470,6 +470,8 @@ def fit_peak_profile(
     convergence_relative_improvement: float = 0.0,
     expected_peak_positions: Optional[Sequence[float]] = None,
     expected_peak_reflections: Optional[Sequence[Reflection]] = None,
+    initial_centres: Optional[Mapping[tuple[int, int, int], float]] = None,
+    initial_single_centre: Optional[float] = None,
 ) -> PeakFitResult:
     from scipy.optimize import curve_fit
 
@@ -614,6 +616,15 @@ def fit_peak_profile(
         else:
             centre_min = float(np.min(x_values)) if index == 0 else 0.5 * (centre_guesses[index - 1] + centre_guess)
             centre_max = float(np.max(x_values)) if index == len(centre_guesses) - 1 else 0.5 * (centre_guess + centre_guesses[index + 1])
+        reflection = component_reflections[index] if index < len(component_reflections) else None
+        seed_centre = None
+        if reflection is not None and initial_centres:
+            seed_centre = initial_centres.get((reflection.h, reflection.k, reflection.l))
+        elif not expected_centres and len(centre_guesses) == 1 and initial_single_centre is not None:
+            if abs(initial_single_centre - centre_guess) <= max(3.0 * fwhm_guess, span * 0.01):
+                seed_centre = initial_single_centre
+        if seed_centre is not None and np.isfinite(seed_centre) and centre_min <= seed_centre <= centre_max:
+            centre_guess = float(seed_centre)
         p0.append(centre_guess)
         lower.append(centre_min)
         upper.append(centre_max)
