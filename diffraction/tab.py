@@ -85,6 +85,7 @@ from .normalization import apply_vanadium_normalization
 from .profile_metadata import calibration_profile_metadata, initial_profile_parameters_from_metadata
 from .pawley import fit_pawley
 from .profiles import PEAK_PROFILE_SPECS, PROFILE_EXP_VOIGT, PROFILE_GSAS_TOF, is_gsas_tof_profile
+from .sequential_fitting import compatibility_key, run_with_seed
 from .raw_dialog import CalibrationDetailsDialog, CreateCalibrationDialog
 from .raw_workflow import (
     RawCalibrationBundle,
@@ -219,42 +220,50 @@ class BatchFitWorker(QObject):
                 self._stop_process(process)
                 return "error", f"Could not run isolated fit: {exc}"
 
+    def _run_attempt(self, request: SpectrumFitRequest) -> tuple[str, object]:
+        timeout_seconds = max(5, int(request.settings.batch_timeout_seconds))
+        deadline = time.monotonic() + timeout_seconds
+
+        def abort_check() -> Optional[str]:
+            if self.cancel_event.is_set():
+                return "Batch fitting cancelled."
+            if time.monotonic() >= deadline:
+                return f"Fit timed out after {timeout_seconds} seconds."
+            return None
+
+        try:
+            if self.use_processes:
+                return self._run_isolated_fit(request, deadline)
+            return "result", fit_spectrum(request, abort_check=abort_check, use_gsas_convergence=True)
+        except Exception as exc:
+            return "error", str(exc)
+
     def run(self) -> None:
         total = len(self.requests)
         completed = 0
+        previous_by_key = {}
         for request in self.requests:
             if self.cancel_event.is_set():
                 break
             self.started_spectrum.emit(completed + 1, total, request.spectrum.source_path.name)
-            timeout_seconds = max(5, int(request.settings.batch_timeout_seconds))
-            deadline = time.monotonic() + timeout_seconds
-
-            def abort_check() -> Optional[str]:
-                if self.cancel_event.is_set():
-                    return "Batch fitting cancelled."
-                if time.monotonic() >= deadline:
-                    return f"Fit timed out after {timeout_seconds} seconds."
-                return None
-
-            try:
-                if self.use_processes:
-                    status, payload = self._run_isolated_fit(request, deadline)
-                    if status == "cancelled":
-                        break
-                    if status == "error":
-                        self.failed.emit(request.spectrum_index, str(payload))
-                    elif status == "partial":
-                        message, curve_payload = payload
-                        self.partial_ready.emit(request.spectrum_index, str(message), curve_payload)
-                    else:
-                        self.result_ready.emit(payload)
-                else:
-                    self.result_ready.emit(
-                        fit_spectrum(request, abort_check=abort_check, use_gsas_convergence=True)
-                    )
-            except Exception as exc:
-                if not self.cancel_event.is_set():
-                    self.failed.emit(request.spectrum_index, str(exc))
+            if getattr(request.settings, "batch_sequential_initialisation", False):
+                key = compatibility_key(request)
+                status, payload, seed = run_with_seed(
+                    request, previous_by_key.get(key), self._run_attempt, self.cancel_event.is_set
+                )
+                if seed is not None:
+                    previous_by_key[key] = seed
+            else:
+                status, payload = self._run_attempt(request)
+            if status == "cancelled" or self.cancel_event.is_set():
+                break
+            if status == "error":
+                self.failed.emit(request.spectrum_index, str(payload))
+            elif status == "partial":
+                message, curve_payload = payload
+                self.partial_ready.emit(request.spectrum_index, str(message), curve_payload)
+            else:
+                self.result_ready.emit(payload)
             completed += 1
             self.progress.emit(completed, total)
         self.finished.emit(self.cancel_event.is_set())
@@ -460,6 +469,11 @@ class FittingSettingsDialog(QDialog):
         self.background_order_spin.setValue(settings.polynomial_order)
         self.use_uncertainties_check = QCheckBox()
         self.use_uncertainties_check.setChecked(settings.use_uncertainties)
+        self.sequential_check = QCheckBox()
+        self.sequential_check.setChecked(settings.batch_sequential_initialisation)
+        self.sequential_check.setToolTip(
+            "Seed each batch fit from the last compatible successful fit. Retry independently if residuals rise."
+        )
         self.max_evaluations_spin = QSpinBox()
         self.max_evaluations_spin.setRange(100, 1_000_000)
         self.max_evaluations_spin.setSingleStep(1000)
@@ -479,6 +493,7 @@ class FittingSettingsDialog(QDialog):
         model_form.addRow("Peak profile function", self.profile_combo)
         model_form.addRow("Background order", self.background_order_spin)
         model_form.addRow("Use uncertainties", self.use_uncertainties_check)
+        model_form.addRow("Use previous fit in batch", self.sequential_check)
         model_form.addRow("Max evaluations / cycles", self.max_evaluations_spin)
         model_form.addRow("Fit timeout / spectrum", self.batch_timeout_spin)
         self.batch_stagnation_improvement_spin.setToolTip(
@@ -597,6 +612,7 @@ class FittingSettingsDialog(QDialog):
             use_uncertainties=self.use_uncertainties_check.isChecked(),
             max_evaluations=int(self.max_evaluations_spin.value()),
             batch_timeout_seconds=int(self.batch_timeout_spin.value()),
+            batch_sequential_initialisation=self.sequential_check.isChecked(),
             gsas_min_delta_chi_square=float(self.batch_stagnation_improvement_spin.value()),
             batch_stagnation_iterations=int(self.batch_stagnation_iterations_spin.value()),
             batch_stagnation_relative_improvement=float(self.batch_stagnation_improvement_spin.value()),
@@ -2435,6 +2451,7 @@ class DiffractionTab(QWidget):
                 f"peak_function={result.profile_name};scope_method=Whole pattern: Pawley;"
                 f"run={spectrum.run_number or ''};bank={spectrum.bank_number or ''};axis={record.display_axis};"
                 f"range_min={low:.6g};range_max={high:.6g};"
+                f"initialisation={record.initialisation};quality_note={record.quality_note};"
                 f"width_model={record.settings.pawley_width_model};profile_parameters={profile_details};"
                 + ";".join(f"lattice_{key}={value:.8g}" for key, value in result.lattice_parameters.items()) + ";"
                 f"reflections={reflection_details}"
@@ -2444,7 +2461,9 @@ class DiffractionTab(QWidget):
                 f"{result.lattice_a:.8g}",
                 self._format_optional_value(result.lattice_a_uncertainty),
                 f"{result.quality.reduced_chi_square:.6g}", f"{result.quality.rwp_percent:.4g}",
-                "Success", "",
+                ("Review" if record.quality_note else "Success") +
+                (f" ({record.initialisation})" if record.initialisation != "Standard" else ""),
+                record.quality_note,
                 *self._lattice_b_c_table_values(result),
             ]
             peak_groups: list[list[str]] = []
@@ -2479,6 +2498,7 @@ class DiffractionTab(QWidget):
                 f"peak_function={result.model_name};scope_method=Individual peak fitting;"
                 f"run={spectrum.run_number or ''};bank={spectrum.bank_number or ''};axis={record.display_axis};"
                 f"range_min={low:.6g};range_max={high:.6g};"
+                f"initialisation={record.initialisation};quality_note={record.quality_note};"
                 f"peak_count={len(peak_groups)};background={background};"
                 f"profile_parameters={profile_details};peaks={peak_details}"
             )
@@ -2486,7 +2506,8 @@ class DiffractionTab(QWidget):
                 self._spectrum_label(spectrum),
                 "", "",
                 f"{result.quality.reduced_chi_square:.6g}", f"{result.quality.rwp_percent:.4g}",
-                "Success", "",
+                ("Review" if record.quality_note else "Success") +
+                (f" ({record.initialisation})" if record.initialisation != "Standard" else ""), record.quality_note,
                 "", "", "", "",
             ]
         row = self._append_structured_result_row(
@@ -2847,6 +2868,8 @@ class DiffractionTab(QWidget):
                 "data_mode": record.data_mode,
                 "range": list(record.selected_range),
                 "settings": asdict(record.settings),
+                "initialisation": record.initialisation,
+                "quality_note": record.quality_note,
                 "quality": asdict(result.quality),
                 "curve": {
                     "x": None if record.curve_x is None else record.curve_x.tolist(),
