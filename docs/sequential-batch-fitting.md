@@ -1,7 +1,7 @@
 # Sequential batch fitting
 
 In Diffraction → Fitting Settings, enable **Use previous fit in batch**. The
-default is off. Fit Batch processes the selected spectra in their displayed
+default is on. Uncheck it to fit spectra independently. Fit Batch processes the selected spectra in their displayed
 order. Each bank and compatible fitting configuration has its own previous
 acceptable result. Spectra with unknown banks are isolated by source path.
 
