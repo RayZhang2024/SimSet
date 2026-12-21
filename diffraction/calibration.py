@@ -80,6 +80,26 @@ def _prominence_threshold(y: np.ndarray) -> float:
     return max(spread * 0.18, float(np.nanmax(finite)) * 0.04, 1.0)
 
 
+def _find_valid_peaks(
+    y: np.ndarray, valid: np.ndarray, *, prominence: float, distance: int = 12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find peaks within contiguous valid bins without creating artificial edges."""
+    from scipy.signal import find_peaks
+
+    indices = np.flatnonzero(np.asarray(valid, dtype=bool) & np.isfinite(y))
+    if not indices.size:
+        return np.array([], dtype=int), np.array([], dtype=float)
+    segments = np.split(indices, np.flatnonzero(np.diff(indices) > 1) + 1)
+    peaks, prominences = [], []
+    for segment in segments:
+        if segment.size < 3:
+            continue
+        local, properties = find_peaks(y[segment], prominence=prominence, distance=distance)
+        peaks.extend(segment[local])
+        prominences.extend(properties["prominences"])
+    return np.asarray(peaks, dtype=int), np.asarray(prominences, dtype=float)
+
+
 def _match_window(expected_tof: float, x_span: float) -> float:
     return max(90.0, min(450.0, 0.012 * abs(float(expected_tof)), 0.04 * float(x_span)))
 
@@ -439,8 +459,6 @@ def refine_ceo2_calibration(
     tof_min: float = OPENGENIE_CALIBRATION_TOF_MIN,
     tof_max: float = OPENGENIE_CALIBRATION_TOF_MAX,
 ) -> CalibrationResult:
-    from scipy.signal import find_peaks
-
     validate_cubic_fm3m_phase(ceo2_phase)
     if not any(atom.element.upper().startswith("CE") for atom in ceo2_phase.atoms):
         raise ValueError("CeO2 calibration requires a phase with a Ce atom site.")
@@ -474,9 +492,7 @@ def refine_ceo2_calibration(
         valid &= np.isfinite(ceo2_spectrum.e) & (ceo2_spectrum.e > 0)
     in_range = valid & (x >= fit_tof_min) & (x <= fit_tof_max)
     prominence_threshold = _prominence_threshold(y[in_range])
-    search_y = np.where(in_range, y, -np.inf)
-    peak_indices, properties = find_peaks(search_y, prominence=prominence_threshold, distance=12)
-    prominences = properties.get("prominences", np.zeros(peak_indices.size, dtype=float))
+    peak_indices, prominences = _find_valid_peaks(y, in_range, prominence=prominence_threshold)
     used_peak_indices: set[int] = set()
     peak_results: list[CalibrationPeakResult] = []
     x_span = float(np.max(x) - np.min(x))
@@ -489,6 +505,7 @@ def refine_ceo2_calibration(
         window = _match_window(expected_tof, x_span)
         nearby = np.flatnonzero(np.abs(x[peak_indices] - expected_tof) <= window)
         if nearby.size == 0:
+            # Retain the local-maximum fallback for weak peaks, using valid bins only.
             local_candidates = np.flatnonzero(in_range & (np.abs(x - expected_tof) <= window))
             if local_candidates.size == 0:
                 peak_results.append(
