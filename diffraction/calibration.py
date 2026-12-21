@@ -56,7 +56,8 @@ def resolve_ceo2_tof_range(
     high = float(np.max(x[valid]))
     if tof_max is not None:
         high = min(high, float(tof_max))
-    if high <= low:
+    selected = x[valid & (x >= low) & (x <= high)]
+    if high <= low or np.unique(selected).size < 2:
         raise ValueError("The requested ToF range does not overlap valid CeO2 data.")
     return low, high
 
