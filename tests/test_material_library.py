@@ -234,7 +234,7 @@ class MaterialManagerTests(unittest.TestCase):
     def test_requested_labels_and_local_only_delete_confirmation(self):
         manager=MaterialManager(self.window,credentials=Mock(),client_factory=Mock())
         self.addCleanup(manager.close)
-        for label in ('Edit','Delete','Update database'):self.assertIn(label,manager.buttons)
+        for label in ('View / Edit','Delete','Update database'):self.assertIn(label,manager.buttons)
         for label in ('Edit / save locally','Discard local','Update library'):self.assertNotIn(label,manager.buttons)
         self.select(manager,'Local')
         with patch.object(QMessageBox,'question',return_value=QMessageBox.No) as confirm:manager.buttons['Delete'].click()
