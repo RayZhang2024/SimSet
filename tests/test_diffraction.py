@@ -149,8 +149,8 @@ class DiffractionFittingTests(unittest.TestCase):
             self.assertEqual(tab.fit_button.text(), "Fit single")
             self.assertFalse(hasattr(tab, "batch_scope_combo"))
             self.assertFalse(hasattr(tab, "data_combo"))
-            self.assertFalse(hasattr(tab, "calibration_button"))
-            self.assertFalse(hasattr(tab, "calibration_status_edit"))
+            self.assertEqual(tab.calibration_button.text(), "Load calibration")
+            self.assertTrue(tab.calibration_status_edit.isReadOnly())
             view_menu = next(action.menu() for action in tab.menu_bar.actions() if action.text() == "View")
             self.assertNotIn("Show Raw Data", [action.text() for action in view_menu.actions()])
             for index in (0, 1):

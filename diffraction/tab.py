@@ -689,8 +689,13 @@ class DiffractionTab(QWidget):
         self.load_button.clicked.connect(self.load_spectrum_dialog)
         self.remove_spectra_button = QPushButton("Remove spectrum(s)")
         self.remove_spectra_button.clicked.connect(self.remove_spectra_dialog)
+        self.calibration_button = QPushButton("Load calibration")
+        self.calibration_button.clicked.connect(self.load_raw_calibration_json_dialog)
         self.phase_button = QPushButton("Load phase")
         self.phase_button.clicked.connect(self.load_phase_dialog)
+        self.calibration_status_edit = QLineEdit()
+        self.calibration_status_edit.setReadOnly(True)
+        self.calibration_status_edit.setPlaceholderText("No calibration loaded")
         self.phase_status_edit = QLineEdit()
         self.phase_status_edit.setReadOnly(True)
         self.spectrum_combo = QComboBox()
@@ -743,8 +748,17 @@ class DiffractionTab(QWidget):
         self._configure_view_limit_edits()
         self.menu_bar = self._build_menu_bar()
 
-        controls_layout.addWidget(self.phase_button, 0, 0)
-        controls_layout.addWidget(self.phase_status_edit, 0, 1)
+        setup_controls = QWidget()
+        setup_layout = QGridLayout(setup_controls)
+        setup_layout.setContentsMargins(0, 0, 0, 0)
+        setup_layout.setHorizontalSpacing(8)
+        setup_layout.setVerticalSpacing(6)
+        setup_layout.addWidget(self.calibration_button, 0, 0)
+        setup_layout.addWidget(self.calibration_status_edit, 0, 1)
+        setup_layout.addWidget(self.phase_button, 1, 0)
+        setup_layout.addWidget(self.phase_status_edit, 1, 1)
+        setup_layout.setColumnStretch(1, 1)
+        controls_layout.addWidget(setup_controls, 0, 0, 1, 2)
         load_buttons = QWidget()
         load_buttons_layout = QHBoxLayout(load_buttons)
         load_buttons_layout.setContentsMargins(0, 0, 0, 0)
@@ -1026,6 +1040,10 @@ class DiffractionTab(QWidget):
         return ""
 
     def _refresh_status_fields(self) -> None:
+        if hasattr(self, "calibration_status_edit"):
+            path = self.active_raw_calibration_path if self.active_raw_calibration is not None else None
+            self.calibration_status_edit.setText(path.name if path else ("Unsaved calibration" if self.active_raw_calibration is not None else ""))
+            self.calibration_status_edit.setToolTip(str(path) if path else "")
         if hasattr(self, "phase_status_edit"):
             self.phase_status_edit.setText(self._phase_summary(self.phase))
 
