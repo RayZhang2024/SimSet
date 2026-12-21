@@ -205,8 +205,7 @@ MESH_FILE_FILTER = "Mesh/CAD files (*.stl *.sat *.ply *.obj *.off *.glb *.gltf);
 MICROSTRAIN_SCALE = 1_000_000.0
 DEFAULT_UI_FONT_POINT_SIZE = 7.0
 MIN_UI_FONT_POINT_SIZE = 3.0
-PLACEMENT_FORM_LABEL_WIDTH = 140
-PLACEMENT_FORM_FIELD_WIDTH = 80
+PLACEMENT_FORM_FIELD_WIDTH = 120
 
 RIETVELD_COUNT_TIME_LAWS = {
     "Al": np.array([0.8, 0.9, 1.1, 1.2], dtype=float),
@@ -327,6 +326,26 @@ class NoWheelComboBox(QComboBox):
 
     def wheelEvent(self, event) -> None:
         event.ignore()
+
+
+class PlanningMaterialComboBox(NoWheelComboBox):
+    """Keep the form responsive while making long material names accessible."""
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(16)
+        self.currentTextChanged.connect(self.setToolTip)
+        self.view().setTextElideMode(Qt.ElideNone)
+        self.view().setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.view().setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+
+    def showPopup(self) -> None:
+        metrics = QFontMetrics(self.font())
+        longest = max((metrics.horizontalAdvance(self.itemText(i)) for i in range(self.count())), default=0)
+        screen = self.screen() or QApplication.primaryScreen()
+        limit = screen.availableGeometry().width() - 24 if screen is not None else 1000
+        self.view().setMinimumWidth(min(max(self.width(), longest + 48), max(120, limit)))
+        super().showPopup()
 
 
 def make_spin_box(value: float, minimum: float, maximum: float, step: float = 1.0) -> QDoubleSpinBox:
@@ -4509,7 +4528,7 @@ class MainWindow(QMainWindow):
         controls_layout.addWidget(self._build_manual_placement_group())
         controls_layout.addWidget(self._build_pose_group())
         controls_layout.addStretch(1)
-        controls_container.setMinimumWidth(PLACEMENT_FORM_LABEL_WIDTH + PLACEMENT_FORM_FIELD_WIDTH + 48)
+        controls_container.setMinimumWidth(280)
         self.controls_scroll = QScrollArea()
         self.controls_scroll.setWidgetResizable(True)
         self.controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -4600,19 +4619,19 @@ class MainWindow(QMainWindow):
 
     def _placement_form_label(self, text: str = "") -> QLabel:
         label = QLabel(text)
-        label.setMinimumWidth(PLACEMENT_FORM_LABEL_WIDTH)
-        label.setMaximumWidth(PLACEMENT_FORM_LABEL_WIDTH)
-        label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
         return label
 
     def _set_placement_field_width(self, *widgets: QWidget) -> None:
         for widget in widgets:
             widget.setMinimumWidth(PLACEMENT_FORM_FIELD_WIDTH)
-            widget.setMaximumWidth(PLACEMENT_FORM_FIELD_WIDTH)
-            widget.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            widget.setMaximumWidth(16777215)
+            widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
     def _add_placement_form_row(self, layout: QFormLayout, label: str, field: QWidget) -> None:
         self._set_placement_field_width(field)
+        layout.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        layout.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         layout.addRow(self._placement_form_label(label), field)
 
     def _add_placement_form_layout_row(self, layout: QFormLayout, row_layout: QLayout) -> None:
@@ -5208,10 +5227,11 @@ class MainWindow(QMainWindow):
             collimator_proxy.addItem(self.collimator.itemText(index))
         collimator_proxy.setCurrentText(self.collimator.currentText())
 
-        material_proxy = NoWheelComboBox()
+        material_proxy = PlanningMaterialComboBox()
         for index in range(self.count_time_material.count()):
             material_proxy.addItem(self.count_time_material.itemText(index))
         material_proxy.setCurrentText(self.count_time_material.currentText())
+        material_proxy.setToolTip(material_proxy.currentText())
         self.count_time_material_proxy = material_proxy
 
         uncertainty_proxy = make_spin_box(
@@ -5258,6 +5278,8 @@ class MainWindow(QMainWindow):
             previous_state = proxy.blockSignals(True)
             proxy.setCurrentText(str(text))
             proxy.blockSignals(previous_state)
+            if isinstance(proxy, PlanningMaterialComboBox):
+                proxy.setToolTip(proxy.currentText())
 
         def sync_target(text: str) -> None:
             previous_state = target.blockSignals(True)
@@ -5795,6 +5817,8 @@ class MainWindow(QMainWindow):
             if selected in names:
                 combo.setCurrentText(selected)
             combo.blockSignals(previous_state)
+            if isinstance(combo, PlanningMaterialComboBox):
+                combo.setToolTip(combo.currentText())
 
     def open_material_acquisition_calibration_dialog(self, initial_record=None, *, database_only=False, new_material=False, initial_name=None) -> None:
         dialog = QDialog(self)
