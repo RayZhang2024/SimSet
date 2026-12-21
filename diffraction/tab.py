@@ -65,6 +65,7 @@ from .export_dialog import ExportNexusDialog
 from .fitting import fit_peak_profile
 from .gsas_exp import parse_gsas_exp
 from .importers import load_focused_spectrum
+from .loading_worker import SpectrumLoadWorker
 from .models import (
     AXIS_D_SPACING,
     AXIS_TOF,
@@ -670,12 +671,19 @@ class DiffractionTab(QWidget):
         self._batch_worker: Optional[BatchFitWorker] = None
         self._batch_process_isolation = True
         self._batch_cancel_event: Optional[threading.Event] = None
+        self._load_thread: Optional[QThread] = None
+        self._load_worker: Optional[SpectrumLoadWorker] = None
+        self._load_cancel_event: Optional[threading.Event] = None
+        self._load_errors: list[str] = []
+        self._load_count = 0
+        self._load_last_corrected: Optional[int] = None
         self._batch_range: Optional[tuple[float, float]] = None
         self._batch_completed_count = 0
         self._batch_selected_indices: Optional[set[int]] = None  # None means all loaded spectra.
         self._span_selector = None
         self._range_axis = AXIS_TOF
         self._build_ui()
+        QApplication.instance().aboutToQuit.connect(self._shutdown_loading)
         self._refresh_batch_selection_display()
         self._load_default_phase()
         self._load_default_calibration_phase()
@@ -1197,61 +1205,108 @@ class DiffractionTab(QWidget):
         self.load_spectrum_paths([Path(path_str) for path_str in paths])
 
     def load_spectrum_paths(self, paths: list[Path]) -> None:
-        corrected_count = 0
-        loaded_count = 0
-        last_corrected_index: Optional[int] = None
-        last_loaded_name = ""
-        for path in paths:
-            if path.suffix.lower() == ".nxs":
-                if self.active_raw_calibration is None:
-                    self._set_status(
-                        f"Cannot analyze {path.name}: load a compatible calibration JSON from the Calibration menu first."
-                    )
-                    continue
-                try:
-                    processed = analyze_sample_nexus(path, self.active_raw_calibration)
-                except Exception as exc:
-                    self._set_status(f"Failed to analyze {path.name}: {exc}")
-                    continue
-                for spectrum in processed:
-                    self.add_processed_spectrum(spectrum, update=False)
-                    loaded_count += 1
-                    last_loaded_name = spectrum.source_path.name
-                continue
-            try:
-                spectrum = load_focused_spectrum(path)
-            except Exception as exc:
-                self._set_status(f"Failed to load {path.name}: {exc}")
-                continue
+        if not paths:
+            return
+        if self._load_thread is not None or self._batch_thread is not None:
+            self._set_status("Wait for the active loading or fitting operation to finish.")
+            return
+        self._load_errors = []
+        self._load_count = 0
+        self._load_last_corrected = None
+        self._load_cancel_event = threading.Event()
+        thread = QThread(self)
+        worker = SpectrumLoadWorker(paths, self.active_raw_calibration,
+                                    self.calibration_result, self.vanadium_spectrum,
+                                    self._load_cancel_event)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.file_loaded.connect(self._accept_loaded_file)
+        worker.file_failed.connect(self._load_failed)
+        worker.progress.connect(self._load_progress)
+        worker.finished.connect(self._loading_finished)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        thread.finished.connect(self._load_thread_finished)
+        self._load_thread, self._load_worker = thread, worker
+        # All widgets are changed on the GUI thread. Defer plotting until loading ends.
+        self._load_controls = [(w, w.isEnabled()) for w in (
+            self.load_button, self.remove_spectra_button, self.calibration_button,
+            self.phase_button, self.fit_button, self.batch_fit_button,
+            self.batch_selection_button, self.clear_results_button,
+            self.delete_selected_button, self.menu_bar,
+        )]
+        for widget, _ in self._load_controls:
+            widget.setEnabled(False)
+        self._load_combo_signals = self.spectrum_combo.blockSignals(True)
+        self.cancel_batch_button.setText("Stop loading")
+        self.cancel_batch_button.setEnabled(True)
+        self.batch_progress.setRange(0, len(paths))
+        self.batch_progress.setValue(0)
+        self.batch_progress.setFormat("%v / %m")
+        self._set_status(f"Loading datasets 0/{len(paths)}.")
+        thread.start()
+
+    def _accept_loaded_file(self, entries) -> None:
+        for spectrum, correction, warning in entries:
             index = len(self.spectra)
             self.spectra.append(spectrum)
             if self._batch_selected_indices is not None:
                 self._batch_selected_indices.add(index)
-            self.corrected_spectra.append(None)
-            self.normalization_results.append(None)
+            self.corrected_spectra.append(correction.corrected_spectrum if correction is not None else None)
+            self.normalization_results.append(correction)
             self._add_spectrum_item(spectrum)
-            last_loaded_name = spectrum.source_path.name
-            loaded_count += 1
-            self._refresh_batch_selection_display()
-            if self._can_auto_normalise_imports():
-                try:
-                    self._apply_normalisation_to_index(index)
-                    corrected_count += 1
-                    last_corrected_index = index
-                except Exception as exc:
-                    self._set_status(f"Auto-correction failed for {spectrum.source_path.name}: {exc}")
-        if loaded_count:
-            self.spectrum_combo.setCurrentIndex(last_corrected_index if last_corrected_index is not None else len(self.spectra) - 1)
-            if corrected_count:
-                noun = "spectrum" if corrected_count == 1 else "spectra"
-                self._set_status(f"Loaded and auto-corrected {corrected_count} {noun}.")
-            elif last_loaded_name:
-                self._set_status(f"Loaded {last_loaded_name}.")
+            self._load_count += 1
+            if correction is not None:
+                self._load_last_corrected = index
+                self.latest_fit_curve = None
+            if warning:
+                self._load_errors.append(warning)
+
+    def _load_progress(self, completed: int, total: int) -> None:
+        self.batch_progress.setRange(0, total)
+        self.batch_progress.setValue(completed)
+        if self._load_cancel_event is None or not self._load_cancel_event.is_set():
+            self._set_status(f"Loading datasets {completed}/{total}.")
+
+    def _load_failed(self, message: str) -> None:
+        self._load_errors.append(message)
+
+    def _loading_finished(self, stopped: bool) -> None:
+        self.spectrum_combo.blockSignals(self._load_combo_signals)
+        if self._load_count:
+            self.spectrum_combo.setCurrentIndex(self._load_last_corrected if self._load_last_corrected is not None else len(self.spectra) - 1)
             self.update_plot()
+        self._refresh_batch_selection_display()
+        for widget, enabled in self._load_controls:
+            widget.setEnabled(enabled)
+        self.cancel_batch_button.setText("Cancel batch")
+        self.cancel_batch_button.setEnabled(False)
+        self.batch_progress.setFormat("%p%")
+        message = (f"Loading stopped. {self._load_count} datasets retained." if stopped
+                   else f"Loading complete. {self._load_count} datasets loaded.")
+        if self._load_errors:
+            message += f" {len(self._load_errors)} warning(s): {self._load_errors[-1]}"
+        self._set_status(message)
+
+    def _load_thread_finished(self) -> None:
+        self._load_thread = self._load_worker = self._load_cancel_event = None
+
+    def _shutdown_loading(self) -> None:
+        """Finish the current read before destroying its QThread on shutdown."""
+        if self._load_thread is not None and self._load_thread.isRunning():
+            if self._load_cancel_event is not None:
+                self._load_cancel_event.set()
+            self._load_thread.quit()
+            self._load_thread.wait()
+
+    def closeEvent(self, event) -> None:
+        self._shutdown_loading()
+        super().closeEvent(event)
 
     def remove_spectra_dialog(self) -> None:
-        if self._batch_thread is not None:
-            self._set_status("Cancel the active batch before removing spectra.")
+        if self._batch_thread is not None or self._load_thread is not None:
+            self._set_status("Wait for loading or fitting to finish before removing spectra.")
             return
         if not self.spectra:
             self._set_status("No loaded spectra to remove.")
@@ -2284,8 +2339,8 @@ class DiffractionTab(QWidget):
             self._refresh_batch_selection_display()
 
     def fit_selected_range(self) -> None:
-        if self._batch_thread is not None:
-            self._set_status("Wait for the active batch fit to finish or cancel it.")
+        if self._batch_thread is not None or self._load_thread is not None:
+            self._set_status("Wait for loading or batch fitting to finish.")
             return
         try:
             self._sync_fitting_settings_from_controls()
@@ -2311,6 +2366,9 @@ class DiffractionTab(QWidget):
             self._set_status(f"Fit failed: {exc}")
 
     def fit_batch(self) -> None:
+        if self._load_thread is not None:
+            self._set_status("Wait for loading to finish or stop loading before fitting.")
+            return
         if self._batch_thread is not None:
             self._set_status("A batch fit is already running.")
             return
@@ -2366,6 +2424,7 @@ class DiffractionTab(QWidget):
         self._batch_worker = worker
         self.batch_progress.setRange(0, len(requests))
         self.batch_progress.setValue(0)
+        self.batch_progress.setFormat("%p%")
         self._batch_completed_count = 0
         self.fit_button.setEnabled(False)
         self.batch_fit_button.setEnabled(False)
@@ -2377,6 +2436,11 @@ class DiffractionTab(QWidget):
         thread.start()
 
     def cancel_batch_fit(self) -> None:
+        if self._load_cancel_event is not None:
+            self._load_cancel_event.set()
+            self.cancel_batch_button.setEnabled(False)
+            self._set_status("Stopping loading after the current file…")
+            return
         if self._batch_cancel_event is not None:
             self._batch_cancel_event.set()
             self.cancel_batch_button.setEnabled(False)
