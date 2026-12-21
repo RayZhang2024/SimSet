@@ -257,11 +257,11 @@ class FittingSettings:
     fit_scope: str = FIT_SCOPE_PEAK
     peak_profile_key: str = "exp_voigt"
     pattern_profile_key: str = "gsas_tof"
-    polynomial_order: int = 2
+    polynomial_order: int = 3
     use_uncertainties: bool = True
     max_evaluations: int = 1000
     batch_timeout_seconds: int = 10
-    batch_sequential_initialisation: bool = False
+    batch_sequential_initialisation: bool = True
     gsas_min_delta_chi_square: float = 0.0001
     batch_stagnation_iterations: int = 25
     batch_stagnation_relative_improvement: float = 0.0001
