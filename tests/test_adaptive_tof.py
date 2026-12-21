@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from diffraction.calibration import resolve_ceo2_tof_range
+from diffraction.calibration import _find_valid_peaks, resolve_ceo2_tof_range
 from diffraction.models import FocusedSpectrum
 from diffraction.raw_workflow import (
     apply_bundle_calibration, create_raw_calibration_bundle, load_raw_calibration_bundle, save_raw_calibration_bundle,
@@ -26,6 +26,19 @@ def spectrum(high):
 
 
 class AdaptiveTofTests(unittest.TestCase):
+    def test_peak_detection_ignores_segment_edges_and_gaps(self):
+        # High values at a range boundary or beside a gap are not peaks.
+        y = np.array([999., 50., 0., 4., 0., 100., np.nan, 100., 0., 8., 0., 2., 0., 70., 999.])
+        valid = np.ones(y.shape, dtype=bool)
+        valid[[0, 6, 14]] = False
+        peaks, prominences = _find_valid_peaks(y, valid, prominence=1., distance=1)
+        np.testing.assert_array_equal(peaks, [3, 9, 11])
+        np.testing.assert_allclose(prominences, [4., 8., 2.])
+        self.assertTrue(np.all(np.isfinite(prominences)))
+        peaks, prominences = _find_valid_peaks(y, np.zeros_like(valid), prominence=1.)
+        self.assertEqual(peaks.size, 0)
+        self.assertEqual(prominences.size, 0)
+
     def test_automatic_ignores_invalid_tail_and_adapts(self):
         self.assertEqual(resolve_ceo2_tof_range(spectrum(59000)), (15978.6, 59000.))
         self.assertEqual(resolve_ceo2_tof_range(spectrum(38000)), (15978.6, 38000.))
