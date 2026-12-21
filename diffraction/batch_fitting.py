@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Optional, Union
+from typing import Callable, Mapping, Optional, Union
 
 import numpy as np
 
@@ -29,6 +29,15 @@ FitResult = Union[PeakFitResult, PawleyFitResult]
 
 
 @dataclass(frozen=True)
+class FitSeed:
+    profile: Mapping[str, float]
+    centres: Mapping[tuple[int, int, int], float]
+    single_centre: Optional[float]
+    width: Optional[float]
+    lattice: Mapping[str, float]
+
+
+@dataclass(frozen=True)
 class SpectrumFitRequest:
     spectrum_index: int
     spectrum: FocusedSpectrum
@@ -37,6 +46,7 @@ class SpectrumFitRequest:
     display_axis: str
     data_mode: str
     selected_range: tuple[float, float]
+    seed: Optional[FitSeed] = None
 
 
 @dataclass(frozen=True)
@@ -52,6 +62,8 @@ class SpectrumFitRecord:
     curve_x: Optional[np.ndarray]
     fit_y: Optional[np.ndarray]
     observed_y: Optional[np.ndarray]
+    initialisation: str = "Standard"
+    quality_note: str = ""
 
     @property
     def residual(self) -> Optional[np.ndarray]:
@@ -176,6 +188,10 @@ def fit_spectrum(
     fit_x_values = convert_axis_values(x_values, request.display_axis, fit_axis, spectrum)
     e_values = spectrum.e[mask] if settings.use_uncertainties and spectrum.e is not None else None
     initial_profile_parameters = initial_profile_parameters_from_metadata(spectrum.metadata, profile_key)
+    if request.seed is not None:
+        initial_profile_parameters = {**(initial_profile_parameters or {}), **request.seed.profile}
+        if request.seed.width is not None:
+            initial_profile_parameters["fwhm"] = request.seed.width
     if use_gsas_convergence is None:
         use_gsas_convergence = bool(enable_stagnation_detection)
     convergence_relative_improvement = fitting_settings_min_dm_over_m(settings) if use_gsas_convergence else 0.0
@@ -234,6 +250,7 @@ def fit_spectrum(
             convergence_relative_improvement=convergence_relative_improvement,
             checkpoint_callback=pawley_checkpoint if checkpoint_callback is not None else None,
             initial_profile_parameters=initial_profile_parameters,
+            initial_lattice_parameters=None if request.seed is None else request.seed.lattice,
         )
     else:
         result = fit_peak_profile(
@@ -249,6 +266,8 @@ def fit_spectrum(
             maxfev=settings.max_evaluations,
             abort_check=abort_check,
             initial_profile_parameters=initial_profile_parameters,
+            initial_centres=None if request.seed is None else request.seed.centres,
+            initial_single_centre=None if request.seed is None else request.seed.single_centre,
             convergence_relative_improvement=convergence_relative_improvement,
             expected_peak_positions=expected_peak_positions,
             expected_peak_reflections=None
