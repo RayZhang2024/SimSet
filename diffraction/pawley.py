@@ -362,7 +362,20 @@ def fit_pawley(
         lattice_fraction,
         fwhm_guess,
     )
-    initial_cell = build_cell(lattice_initial)
+    # Estimate current-spectrum intensities at the actual starting cell.
+    # The bounds remain centred on the independently estimated cell.
+    lattice_seed = list(lattice_initial)
+    if initial_lattice_parameters:
+        for index, name in enumerate(lattice_names):
+            try:
+                value = float(initial_lattice_parameters[name])
+            except (KeyError, TypeError, ValueError):
+                continue
+            lower_bound = lattice_initial[index] * (1.0 - lattice_fraction)
+            upper_bound = lattice_initial[index] * (1.0 + lattice_fraction)
+            if np.isfinite(value) and lower_bound <= value <= upper_bound:
+                lattice_seed[index] = value
+    initial_cell = build_cell(lattice_seed)
     peak_signal = np.maximum(y_values - background_guess, 0.0)
     intensity_guesses = []
     for reflection in reflections:
@@ -469,15 +482,6 @@ def fit_pawley(
 
     lower = [value * (1.0 - lattice_fraction) for value in lattice_initial] + shape_lower + [0.0] * len(reflections) + [-np.inf] * (order + 1)
     upper = [value * (1.0 + lattice_fraction) for value in lattice_initial] + shape_upper + [np.inf] * len(reflections) + [np.inf] * (order + 1)
-    lattice_seed = list(lattice_initial)
-    if initial_lattice_parameters:
-        for index, name in enumerate(lattice_names):
-            try:
-                value = float(initial_lattice_parameters[name])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if np.isfinite(value) and lower[index] <= value <= upper[index]:
-                lattice_seed[index] = value
     p0 = lattice_seed + shape_p0 + intensity_guesses + [background_guess] + [0.0] * order
 
     def reflection_fwhm(shape_values: dict[str, float], cell, reflection_hkl: tuple[int, int, int]) -> float:
