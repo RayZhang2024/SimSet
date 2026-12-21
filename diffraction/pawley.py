@@ -305,6 +305,7 @@ def fit_pawley(
     convergence_relative_improvement: Optional[float] = None,
     checkpoint_callback: Optional[Callable[[np.ndarray, np.ndarray, np.ndarray, str], None]] = None,
     initial_profile_parameters: Optional[Mapping[str, float]] = None,
+    initial_lattice_parameters: Optional[Mapping[str, float]] = None,
 ) -> PawleyFitResult:
     from scipy.optimize import least_squares
 
@@ -361,7 +362,20 @@ def fit_pawley(
         lattice_fraction,
         fwhm_guess,
     )
-    initial_cell = build_cell(lattice_initial)
+    # Estimate current-spectrum intensities at the actual starting cell.
+    # The bounds remain centred on the independently estimated cell.
+    lattice_seed = list(lattice_initial)
+    if initial_lattice_parameters:
+        for index, name in enumerate(lattice_names):
+            try:
+                value = float(initial_lattice_parameters[name])
+            except (KeyError, TypeError, ValueError):
+                continue
+            lower_bound = lattice_initial[index] * (1.0 - lattice_fraction)
+            upper_bound = lattice_initial[index] * (1.0 + lattice_fraction)
+            if np.isfinite(value) and lower_bound <= value <= upper_bound:
+                lattice_seed[index] = value
+    initial_cell = build_cell(lattice_seed)
     peak_signal = np.maximum(y_values - background_guess, 0.0)
     intensity_guesses = []
     for reflection in reflections:
@@ -466,9 +480,9 @@ def fit_pawley(
             shape_upper[index] = calibrated_upper
             shape_p0[index] = min(max(seeded_value, shape_lower[index]), shape_upper[index])
 
-    p0 = list(lattice_initial) + shape_p0 + intensity_guesses + [background_guess] + [0.0] * order
     lower = [value * (1.0 - lattice_fraction) for value in lattice_initial] + shape_lower + [0.0] * len(reflections) + [-np.inf] * (order + 1)
     upper = [value * (1.0 + lattice_fraction) for value in lattice_initial] + shape_upper + [np.inf] * len(reflections) + [np.inf] * (order + 1)
+    p0 = lattice_seed + shape_p0 + intensity_guesses + [background_guess] + [0.0] * order
 
     def reflection_fwhm(shape_values: dict[str, float], cell, reflection_hkl: tuple[int, int, int]) -> float:
         if profile.uses_gsas2_tof_widths:

@@ -114,6 +114,7 @@ class BatchSelectionTests(unittest.TestCase):
         self.tab.range_min_edit.setText("1.95")
         self.tab.range_max_edit.setText("2.1")
         self.tab._batch_process_isolation = False
+        self.tab.fitting_settings.batch_sequential_initialisation = False
         received = []
         self.tab._append_fit_record = received.append
 
