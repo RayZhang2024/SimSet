@@ -54,6 +54,16 @@ ROOT = Path(__file__).resolve().parents[1]
 HIST = ROOT / "Hist"
 
 
+def wait_for_spectrum_loading(tab, app):
+    deadline = time.monotonic() + 15
+    while tab._load_thread is not None and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.005)
+    if tab._load_thread is not None:
+        tab._shutdown_loading()
+        raise AssertionError("Spectrum loading did not finish")
+
+
 def scipy_available() -> bool:
     try:
         import scipy  # noqa: F401
@@ -143,6 +153,7 @@ class DiffractionFittingTests(unittest.TestCase):
         try:
             for bank in (1, 2):
                 tab.load_spectrum_paths([HIST / f"ENGINX373922_{bank}.his"])
+                wait_for_spectrum_loading(tab, app)
                 index = bank - 1
                 self.assertEqual(tab.spectrum_combo.itemText(index), f"373922_{bank}")
                 self.assertIn(f"ENGINX373922_{bank}.his", tab.spectrum_combo.itemData(index, Qt.ToolTipRole))
@@ -1192,6 +1203,7 @@ class DiffractionFittingTests(unittest.TestCase):
         self.assertEqual(tab.spectrum_combo.count(), 0)
 
         tab.load_spectrum_paths([HIST / "ENGINX373922_1.his"])
+        wait_for_spectrum_loading(tab, app)
 
         self.assertEqual(tab.spectrum_combo.count(), 1)
         self.assertIsNotNone(tab.corrected_spectra[0])
@@ -1442,6 +1454,7 @@ class DiffractionFittingTests(unittest.TestCase):
         tab = DiffractionTab()
         try:
             tab.load_spectrum_paths([HIST / "ENGINX373922_1.his"])
+            wait_for_spectrum_loading(tab, app)
             for low, high in ((20000.0, 21000.0), (23000.0, 22000.0), (25000.0, 26000.0)):
                 tab._on_span_selected(low, high)
                 tab.update_plot()
@@ -1737,6 +1750,7 @@ class DiffractionFittingTests(unittest.TestCase):
 
         class FakeTab:
             _batch_thread = None
+            _load_thread = None
 
             def __init__(self) -> None:
                 self.fitting_settings = FittingSettings(batch_timeout_seconds=1)
