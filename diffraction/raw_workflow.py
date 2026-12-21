@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Mapping, Optional
 
 import numpy as np
 
-from .calibration import refine_raw_ceo2_bank_calibration
+from .calibration import (
+    OPENGENIE_CALIBRATION_TOF_MIN,
+    refine_raw_ceo2_bank_calibration,
+    resolve_ceo2_tof_range,
+)
 from .focusing import FOCUSING_CONVENTION_VERSION, focus_enginx_bank, rebin_histogram_overlap
 from .models import CalibrationResult, FocusedSpectrum, InstrumentCalibration, PhaseModel, spectrum_with_calibration
 from .nexus import read_enginx_histogram_nexus
@@ -268,12 +273,17 @@ def create_raw_calibration_bundle(
     *,
     masked_spectrum_ids: Mapping[int, set[int]] | None = None,
     smooth_reference: bool = False,
+    tof_range_us: tuple[float, float] | None = None,
 ) -> tuple[RawCalibrationBundle, Mapping[int, Mapping[str, object]]]:
+    if tof_range_us is not None:
+        if len(tof_range_us) != 2 or not np.all(np.isfinite(tof_range_us)) or tof_range_us[1] <= tof_range_us[0]:
+            raise ValueError("Enter finite ToF limits with the upper limit greater than the lower limit.")
     reference_run = read_enginx_histogram_nexus(reference_path)
     ceo2_run = read_enginx_histogram_nexus(ceo2_path)
     masks = masked_spectrum_ids or {}
     records = []
     diagnostics: dict[int, Mapping[str, object]] = {}
+    range_details = {}
     for bank_number in (1, 2):
         mask = masks.get(bank_number, set())
         focused_reference, reference_diagnostics = focus_enginx_bank(
@@ -307,6 +317,13 @@ def create_raw_calibration_bundle(
             response_coverage_fraction=tuple(float(value) for value in response_coverage),
         )
         corrected_ceo2 = apply_saved_reference_response(focused_ceo2, provisional_record)
+        requested_low, requested_high = (
+            tof_range_us if tof_range_us is not None else (OPENGENIE_CALIBRATION_TOF_MIN, None)
+        )
+        try:
+            fit_low, fit_high = resolve_ceo2_tof_range(corrected_ceo2, requested_low, requested_high)
+        except ValueError as exc:
+            raise ValueError(f"Bank {bank_number}: {exc}") from exc
         local_peak_fits: dict[str, object] = {}
 
         def retain_local_fit(stage: str, payload: Mapping[str, object]) -> None:
@@ -315,8 +332,17 @@ def create_raw_calibration_bundle(
                 local_peak_fits[reflection.label] = payload["fit"]
 
         result = refine_raw_ceo2_bank_calibration(
-            corrected_ceo2, ceo2_phase, progress_callback=retain_local_fit
+            corrected_ceo2, ceo2_phase, progress_callback=retain_local_fit,
+            tof_min=fit_low, tof_max=fit_high,
         )
+        accepted_tof = [
+            float(peak.fitted_tof) for peak in result.peak_results
+            if peak.accepted and peak.fitted_tof is not None and np.isfinite(peak.fitted_tof)
+        ]
+        range_details[str(bank_number)] = {
+            "effective_range_us": [fit_low, fit_high],
+            "accepted_peak_range_us": [min(accepted_tof), max(accepted_tof)] if accepted_tof else None,
+        }
         records.append(_bank_record_from_result(focused_reference, corrected_ceo2, result, smooth_reference=smooth_reference))
         diagnostics[bank_number] = {
             "reference": reference_diagnostics,
@@ -332,7 +358,15 @@ def create_raw_calibration_bundle(
             "reference": {"run": reference_run.run_number, "title": reference_run.title, "charge_uah": reference_run.proton_charge_uah, "file_identity": file_identity(reference_path)},
             "ceo2": {"run": ceo2_run.run_number, "title": ceo2_run.title, "charge_uah": ceo2_run.proton_charge_uah, "file_identity": file_identity(ceo2_path)},
         },
-        ceo2_standard={"name": ceo2_phase.name, "lattice_parameter_angstrom": ceo2_phase.a, "source": "Hist/CEO2.EXP"},
+        ceo2_standard={
+            "name": ceo2_phase.name, "lattice_parameter_angstrom": ceo2_phase.a, "source": "Hist/CEO2.EXP",
+            "tof_selection": {
+                "mode": "custom" if tof_range_us is not None else "automatic",
+                "requested_range_us": list(tof_range_us) if tof_range_us is not None
+                else [OPENGENIE_CALIBRATION_TOF_MIN, None],
+                "banks": range_details,
+            },
+        },
         scientific_status="provisional: internally fitted, not independently absolute-validated",
         remaining_validation_gaps=(
             "No independently trusted focused ENGIN-X reference was available for absolute validation.",
@@ -453,6 +487,20 @@ def apply_bundle_calibration(spectrum: FocusedSpectrum, bundle: RawCalibrationBu
     centres = spectrum.x_centres
     if float(np.max(centres)) < low or float(np.min(centres)) > high:
         raise ValueError("Spectrum TOF range does not overlap the saved calibration's usable range.")
+    selection = bundle.ceo2_standard.get("tof_selection", {})
+    bank_range = selection.get("banks", {}).get(str(record.bank_number), {})
+    accepted_range = bank_range.get("accepted_peak_range_us")
+    finite_centres = centres[np.isfinite(centres) & np.isfinite(spectrum.y)]
+    extrapolated = bool(
+        accepted_range and finite_centres.size
+        and (float(np.min(finite_centres)) < accepted_range[0] or float(np.max(finite_centres)) > accepted_range[1])
+    )
+    if extrapolated:
+        warnings.warn(
+            f"Bank {record.bank_number}: sample ToF extends beyond the accepted CeO2 peak range "
+            f"({accepted_range[0]:.1f}–{accepted_range[1]:.1f} µs); calibration is extrapolated.",
+            UserWarning, stacklevel=2,
+        )
     return spectrum_with_calibration(
         spectrum,
         InstrumentCalibration(difc=record.difc, tzero=record.tzero, difa=record.difa),
@@ -462,6 +510,9 @@ def apply_bundle_calibration(spectrum: FocusedSpectrum, bundle: RawCalibrationBu
             "raw_calibration_scientific_status": bundle.scientific_status,
             "calibration_rms_tof": record.rms_residual_tof,
             "calibration_usable_tof_range_us": list(record.usable_tof_range_us),
+            "calibration_accepted_peak_range_us": accepted_range,
+            "calibration_extrapolated": extrapolated,
             "accepted_calibration_model": record.calibration_model,
         },
     )
+
