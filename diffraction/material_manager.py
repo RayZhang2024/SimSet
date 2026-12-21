@@ -4,7 +4,7 @@ import json
 from PyQt5.QtCore import QThread
 from PyQt5.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLineEdit,
     QCheckBox, QPushButton, QLabel, QTableWidget, QTableWidgetItem, QAbstractItemView,
-    QHeaderView, QDialogButtonBox, QMessageBox, QPlainTextEdit)
+    QHeaderView, QDialogButtonBox, QMessageBox, QPlainTextEdit, QProxyStyle, QStyle)
 from .material_library import (RepositoryConfig, GitHubMaterials, CredentialStore, material_record_key,
     LibraryError, PublishConflict, atomic_json)
 
@@ -49,6 +49,12 @@ class Job(QThread):
         finally:
             self.operation = None
 
+class _MaterialTooltipStyle(QProxyStyle):
+    def styleHint(self, hint, option=None, widget=None, returnData=None):
+        if hint == QStyle.SH_ToolTip_WakeUpDelay:
+            return 700
+        return super().styleHint(hint, option, widget, returnData)
+
 class MaterialManager(QDialog):
     def __init__(self, window, *, credentials=None, client_factory=GitHubMaterials):
         super().__init__(window)
@@ -78,10 +84,25 @@ class MaterialManager(QDialog):
             layout.addWidget(widget)
         actions = QHBoxLayout()
         self.buttons = {}
-        for label, slot in [('Add', self.add), ('Edit', self.edit),
+        self.tooltip_style = _MaterialTooltipStyle()
+        self.tooltip_style.setParent(self)
+        tooltips = {
+            'Add': 'Create a new material calibration.',
+            'View / Edit': 'View / edit the selected material calibration.',
+            'Delete': 'Delete the selected material. Shared deletion requires admin authorisation.',
+            'Update database': 'Download the latest materials database from GitHub.',
+            'Publish…': 'Publish the selected material to the shared GitHub database.',
+            'Close': 'Close Material Manager.',
+            'Repository settings…': 'Configure the GitHub repository and branch used for shared materials.',
+            'Forget saved token': 'Remove the publishing token saved on this computer.',
+            'Compare / resolve…': 'Compare local changes with the shared material and resolve revision conflicts.',
+        }
+        for label, slot in [('Add', self.add), ('View / Edit', self.edit),
                             ('Delete', self.discard), ('Update database', self.update_library),
                             ('Publish…', self.publish), ('Close', self.reject)]:
             button = QPushButton(label)
+            button.setToolTip(tooltips[label])
+            button.setStyle(self.tooltip_style)
             button.clicked.connect(slot)
             actions.addWidget(button)
             self.buttons[label] = button
@@ -90,6 +111,8 @@ class MaterialManager(QDialog):
         for label, slot in [('Repository settings…', self.settings), ('Forget saved token', self.forget),
                             ('Compare / resolve…', self.compare)]:
             button = QPushButton(label)
+            button.setToolTip(tooltips[label])
+            button.setStyle(self.tooltip_style)
             button.clicked.connect(slot)
             settings.addWidget(button)
         layout.addLayout(settings)
@@ -154,7 +177,7 @@ class MaterialManager(QDialog):
     def selection_changed(self):
         kind, record, _ = self.selected()
         busy = self._task is not None
-        self.buttons['Edit'].setEnabled(not busy and kind is not None)
+        self.buttons['View / Edit'].setEnabled(not busy and kind is not None)
         self.buttons['Publish…'].setEnabled(not busy and record is not None and kind != 'Shared')
         self.buttons['Delete'].setEnabled(not busy and record is not None)
         self.summary.setText('' if record is None else
