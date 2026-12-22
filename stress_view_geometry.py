@@ -5,7 +5,7 @@ from collections import Counter
 from itertools import combinations
 
 import numpy as np
-from scipy.spatial import Delaunay, QhullError
+from scipy.spatial import Delaunay, QhullError, cKDTree
 
 
 def match_measurements(points, rows):
@@ -252,6 +252,12 @@ def clipped_map(xy, values, section):
     xy, values = np.asarray(xy), np.asarray(values)
     if len(xy) < 3:
         raise ValueError("At least three noncollinear points are required.")
+    # Qhull may silently omit coincident vertices, assigning an arbitrary value
+    # when distinct measurement IDs project to the same location.
+    scale = max(1.0, float(np.linalg.norm(np.ptp(xy, axis=0))))
+    if cKDTree(xy).query_pairs(r=max(1e-9, scale * 1e-10)):
+        raise ValueError("Measurement points overlap in the section plane. "
+                         "Resolve duplicate positions before interpolating; showing points only.")
     try:
         delaunay = Delaunay(xy)
     except QhullError as exc:
