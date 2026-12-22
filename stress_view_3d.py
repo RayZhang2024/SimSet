@@ -258,8 +258,19 @@ class Stress3DDialog(QDialog):
                                               clim=(low, high), show_scalar_bar=not i,
                                               scalar_bar_args={"title": label}, name=f"section{i}",
                                               reset_camera=False, render=False)
-            if self.show_points.isChecked() or self.mode.currentIndex() == 1 or not any(s["mesh"] is not None for s in visible):
+            ids = np.array([], dtype=int)
+            if self.show_points.isChecked() or self.mode.currentIndex() == 1 or not visible:
                 ids = np.arange(len(self.xyz)) if selected in (-1, None) or not visible else visible[0]["ids"]
+            else:
+                # Failed sections and ungrouped measurements must remain visible
+                # even if other sections have maps and Show points is unchecked.
+                failed = [s["ids"] for s in visible if s["mesh"] is None]
+                if selected in (-1, None):
+                    grouped = np.concatenate([s["ids"] for s in self.sections]) if self.sections else np.array([], dtype=int)
+                    failed.append(np.setdiff1d(np.arange(len(self.xyz)), grouped))
+                if failed:
+                    ids = np.unique(np.concatenate(failed)).astype(int)
+            if len(ids):
                 points = pv.PolyData(self.xyz[ids])
                 points["value"] = self.values[ids]
                 self.plotter.add_mesh(points, scalars="value", cmap="viridis", clim=(low, high),
