@@ -11,6 +11,7 @@ import numpy as np
 
 from .calibration import (
     OPENGENIE_CALIBRATION_TOF_MIN,
+    validate_calibration_peak_profile,
     refine_raw_ceo2_bank_calibration,
     resolve_ceo2_tof_range,
 )
@@ -18,6 +19,7 @@ from .focusing import FOCUSING_CONVENTION_VERSION, focus_enginx_bank, rebin_hist
 from .models import CalibrationResult, FocusedSpectrum, InstrumentCalibration, PhaseModel, spectrum_with_calibration
 from .nexus import read_enginx_histogram_nexus
 from .normalization import _smooth_response
+from .profiles import PROFILE_EXP_VOIGT
 
 
 RAW_WORKFLOW_FORMAT = "SimSetup ENGIN-X raw calibration"
@@ -274,7 +276,9 @@ def create_raw_calibration_bundle(
     masked_spectrum_ids: Mapping[int, set[int]] | None = None,
     smooth_reference: bool = False,
     tof_range_us: tuple[float, float] | None = None,
+    peak_profile: str = PROFILE_EXP_VOIGT,
 ) -> tuple[RawCalibrationBundle, Mapping[int, Mapping[str, object]]]:
+    validate_calibration_peak_profile(peak_profile)
     if tof_range_us is not None:
         if len(tof_range_us) != 2 or not np.all(np.isfinite(tof_range_us)) or tof_range_us[1] <= tof_range_us[0]:
             raise ValueError("Enter finite ToF limits with the upper limit greater than the lower limit.")
@@ -333,7 +337,7 @@ def create_raw_calibration_bundle(
 
         result = refine_raw_ceo2_bank_calibration(
             corrected_ceo2, ceo2_phase, progress_callback=retain_local_fit,
-            tof_min=fit_low, tof_max=fit_high,
+            tof_min=fit_low, tof_max=fit_high, peak_profile=peak_profile,
         )
         accepted_tof = [
             float(peak.fitted_tof) for peak in result.peak_results
@@ -360,6 +364,7 @@ def create_raw_calibration_bundle(
         },
         ceo2_standard={
             "name": ceo2_phase.name, "lattice_parameter_angstrom": ceo2_phase.a, "source": "Hist/CEO2.EXP",
+            "peak_profile": peak_profile,
             "tof_selection": {
                 "mode": "custom" if tof_range_us is not None else "automatic",
                 "requested_range_us": list(tof_range_us) if tof_range_us is not None

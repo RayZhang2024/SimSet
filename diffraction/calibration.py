@@ -23,6 +23,9 @@ from .models import (
 )
 from .profiles import (
     PROFILE_EXP_VOIGT,
+    PROFILE_GSAS2_TOF_PV,
+    PROFILE_GSAS_TOF_3,
+    PROFILE_PSEUDO_VOIGT,
     PROFILE_GSAS_TOF,
     back_to_back_tail_bounds,
     evaluate_peak_profile,
@@ -32,6 +35,19 @@ from .profiles import (
 CalibrationProgressCallback = Callable[[str, Mapping[str, object]], None]
 OPENGENIE_CALIBRATION_TOF_MIN = 15978.6
 OPENGENIE_CALIBRATION_TOF_MAX = 40744.4
+
+CALIBRATION_PEAK_PROFILES = (
+    (PROFILE_EXP_VOIGT, "Open GENIE Voigt + exponential"),
+    (PROFILE_PSEUDO_VOIGT, "Symmetric pseudo-Voigt"),
+    (PROFILE_GSAS_TOF_3, "GSAS back-to-back pseudo-Voigt (profile 3)"),
+    (PROFILE_GSAS2_TOF_PV, "GSAS-II TOF double-exponential PV"),
+)
+
+
+def validate_calibration_peak_profile(profile: str) -> str:
+    if profile not in dict(CALIBRATION_PEAK_PROFILES):
+        raise ValueError(f"Unsupported CeO2 calibration peak function: {profile}")
+    return profile
 
 
 def resolve_ceo2_tof_range(
@@ -458,7 +474,9 @@ def refine_ceo2_calibration(
     progress_callback: Optional[CalibrationProgressCallback] = None,
     tof_min: float = OPENGENIE_CALIBRATION_TOF_MIN,
     tof_max: float = OPENGENIE_CALIBRATION_TOF_MAX,
+    peak_profile: str = PROFILE_EXP_VOIGT,
 ) -> CalibrationResult:
+    validate_calibration_peak_profile(peak_profile)
     validate_cubic_fm3m_phase(ceo2_phase)
     if not any(atom.element.upper().startswith("CE") for atom in ceo2_phase.atoms):
         raise ValueError("CeO2 calibration requires a phase with a Ce atom site.")
@@ -559,7 +577,7 @@ def refine_ceo2_calibration(
             continue
         try:
             fit_result = fit_peak_profile(
-                PROFILE_EXP_VOIGT,
+                peak_profile,
                 x[fit_mask],
                 y[fit_mask],
                 ceo2_spectrum.e[fit_mask] if ceo2_spectrum.e is not None else None,
@@ -799,6 +817,7 @@ def refine_raw_ceo2_bank_calibration(
     progress_callback: Optional[CalibrationProgressCallback] = None,
     tof_min: float = OPENGENIE_CALIBRATION_TOF_MIN,
     tof_max: float = OPENGENIE_CALIBRATION_TOF_MAX,
+    peak_profile: str = PROFILE_EXP_VOIGT,
 ) -> CalibrationResult:
     """Fit raw-focused CeO2 peak centres with a weighted quadratic TOF/d model."""
     first_pass = refine_ceo2_calibration(
@@ -809,6 +828,7 @@ def refine_raw_ceo2_bank_calibration(
         progress_callback=None,
         tof_min=tof_min,
         tof_max=tof_max,
+        peak_profile=peak_profile,
     )
     refined_seed_spectrum = spectrum_with_calibration(ceo2_spectrum, first_pass.single_peak_calibration)
 
@@ -824,6 +844,7 @@ def refine_raw_ceo2_bank_calibration(
         progress_callback=raw_progress,
         tof_min=tof_min,
         tof_max=tof_max,
+        peak_profile=peak_profile,
     )
     calibration, rms, updated_peaks, uncertainties = _quadratic_calibration_from_peaks(
         list(result.peak_results), minimum_peaks

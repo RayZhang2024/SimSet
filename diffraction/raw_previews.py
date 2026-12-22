@@ -137,7 +137,11 @@ class Ceo2FitPreview(_BankPreview):
             axes.plot(x, y, ".", color="#2877ae", markersize=3, label="Measured pattern")
             axes.plot(x, model, color="#bf513c", lw=1.4, label=f"{fit.model_name} fit")
             axes.plot(x, background, "--", color="#5e676e", lw=1, label="Linear background")
-            axes.axvline(peak.fitted_tof, color="#22805c", lw=0.9, label="Fitted centre")
+            axes.axvline(fit.centre, color="#22805c", lw=0.9, label="Fitted centre")
+            maximum = _fitted_peak_maximum(x, model - background)
+            if maximum is not None:
+                axes.axvline(maximum, color="#8562aa", lw=0.9, linestyle=":", label="Fitted peak maximum")
+                residual_axes.set_title(f"Maximum − centre: {maximum - fit.centre:.2f} µs", fontsize=9)
             residual_axes.plot(x, y - model, color="#394b59", lw=0.8)
             axes.legend(loc="best")
         else:
@@ -150,6 +154,20 @@ class Ceo2FitPreview(_BankPreview):
         uncertainty = f"{peak.tof_uncertainty:.4f} us" if peak.tof_uncertainty is not None else "unavailable"
         axes.set_title(f"{peak.reflection.label}: centre {centre}; uncertainty {uncertainty}")
         canvas.draw()
+
+
+def _fitted_peak_maximum(x: np.ndarray, peak: np.ndarray) -> float | None:
+    """Return the sampled component maximum, excluding its fitted background."""
+    x, peak = np.asarray(x, dtype=float), np.asarray(peak, dtype=float)
+    if x.size < 3 or x.shape != peak.shape:
+        return None
+    valid = np.isfinite(x) & np.isfinite(peak)
+    if not np.all(valid) or np.ptp(peak) <= 0:
+        return None
+    index = int(np.argmax(peak))
+    if index == 0 or index == x.size - 1:
+        return None
+    return float(x[index])
 
 
 class QuadraticCalibrationPreview(_BankPreview):

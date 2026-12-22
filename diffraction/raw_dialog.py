@@ -5,11 +5,12 @@ from typing import Optional
 
 import numpy as np
 from PyQt5.QtWidgets import (
-    QCheckBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QTextEdit, QVBoxLayout,
 )
 
-from .calibration import OPENGENIE_CALIBRATION_TOF_MIN, OPENGENIE_CALIBRATION_TOF_MAX
+from .calibration import CALIBRATION_PEAK_PROFILES, OPENGENIE_CALIBRATION_TOF_MIN, OPENGENIE_CALIBRATION_TOF_MAX
+from .profiles import PROFILE_EXP_VOIGT
 from .raw_previews import Ceo2FitPreview, OpenBeamPreview, QuadraticCalibrationPreview
 from .raw_workflow import RawCalibrationBundle, create_raw_calibration_bundle, save_raw_calibration_bundle
 
@@ -40,6 +41,7 @@ def bundle_details(bundle: RawCalibrationBundle, filename: Optional[str] = None)
         "Accepted model: TOF = DIFC * d + TZERO (DIFA = 0)" if legacy
         else "Accepted model: TOF = DIFC * d + DIFA * d^2 + TZERO",
         "Reference response: charge-normalized histogram bin integrals (counts/uAh)",
+        f"Individual peak function: {dict(CALIBRATION_PEAK_PROFILES).get(bundle.ceo2_standard.get('peak_profile', PROFILE_EXP_VOIGT), 'Unknown')}",
     ]
     for record in bundle.banks:
         valid = np.asarray(record.response_valid_mask, dtype=bool)
@@ -132,6 +134,10 @@ class CreateCalibrationDialog(QDialog):
         self.custom_tof_range.setToolTip(
             "Automatic uses 15978.6 µs as the lower limit and the highest valid corrected CeO2 ToF per bank."
         )
+        self.peak_profile = QComboBox()
+        for key, label in CALIBRATION_PEAK_PROFILES:
+            self.peak_profile.addItem(label, key)
+        form.addRow("Peak function", self.peak_profile)
         layout.addLayout(form)
 
         actions = QHBoxLayout()
@@ -171,6 +177,7 @@ class CreateCalibrationDialog(QDialog):
         self.custom_tof_range.toggled.connect(self._range_changed)
         self.tof_min.textChanged.connect(self._range_changed)
         self.tof_max.textChanged.connect(self._range_changed)
+        self.peak_profile.currentIndexChanged.connect(self._range_changed)
 
     def _range_changed(self, *_args) -> None:
         if self.bundle is None:
@@ -180,7 +187,7 @@ class CreateCalibrationDialog(QDialog):
         self.save_button.setEnabled(False)
         for button in (self.open_beam_preview_button, self.ceo2_review_button, self.quadratic_review_button):
             button.setEnabled(False)
-        self.status.setText("ToF selection changed. Process both banks again before saving.")
+        self.status.setText("Calibration settings changed. Process both banks again before saving.")
 
     def _tof_range(self) -> tuple[float, float] | None:
         if not self.custom_tof_range.isChecked():
@@ -231,6 +238,7 @@ class CreateCalibrationDialog(QDialog):
                 masked_spectrum_ids=masks,
                 smooth_reference=self.smooth_reference.isChecked(),
                 tof_range_us=self._tof_range(),
+                peak_profile=self.peak_profile.currentData(),
             )
             self.diagnostics.setPlainText(bundle_details(self.bundle))
             self.save_button.setEnabled(True)
