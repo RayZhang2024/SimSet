@@ -5549,6 +5549,8 @@ class MainWindow(QMainWindow):
         plot_button.clicked.connect(self.plot_selected_stress_columns)
         map_button = QPushButton("2D Map")
         map_button.clicked.connect(self.open_stress_2d_mapping_dialog)
+        view_button = QPushButton("3D View")
+        view_button.clicked.connect(self.open_stress_3d_view)
         save_csv_button = QPushButton("Save CSV")
         save_csv_button.clicked.connect(self.save_stress_csv_dialog)
 
@@ -5559,6 +5561,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(equations_button)
         layout.addWidget(plot_button)
         layout.addWidget(map_button)
+        layout.addWidget(view_button)
         layout.addWidget(save_csv_button)
         layout.addStretch(1)
         return toolbar
@@ -7579,6 +7582,38 @@ class MainWindow(QMainWindow):
         button_box.rejected.connect(dialog.reject)
         layout.addWidget(button_box)
         canvas.draw()
+        dialog.exec_()
+
+    def open_stress_3d_view(self) -> None:
+        from stress_view_3d import Stress3DDialog
+
+        columns = [(col, self.stress_column_label(col))
+                   for col in range(2, self.stress_table.columnCount())]
+        rows_by_column = {}
+        for col, _label in columns:
+            rows = [(self._stress_cell_text(row, 1), self._stress_cell_text(row, col))
+                    for row in range(self.stress_table.rowCount())]
+            rows_by_column[col] = [(label, value) for label, value in rows if label or value]
+        selected = {index.column() for index in self.stress_table.selectedIndexes()}
+        selected_column = next(iter(selected)) if len(selected) == 1 else self.stress_table.currentColumn()
+        points_path = None
+        try:
+            candidate = Path(self.measurement_source_text)
+            if candidate.is_file():
+                points_path = candidate
+        except (OSError, ValueError):
+            pass
+        plan_points = []
+        for row in range(self.measurement_table.rowCount()):
+            items = [self.measurement_table.item(row, col) for col in range(4)]
+            values = ["" if item is None else item.text().strip() for item in items]
+            if any(values):
+                plan_points.append(tuple(values))
+        dialog = Stress3DDialog(
+            self, columns, rows_by_column, selected_column, load_mesh_as_polydata,
+            mesh=self.model_mesh, mesh_path=self.mesh_path, points_path=points_path,
+            initial_points=plan_points,
+        )
         dialog.exec_()
 
     def selected_stress_map_value_column(self) -> int:
