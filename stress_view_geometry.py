@@ -5,7 +5,7 @@ from collections import Counter
 from itertools import combinations
 
 import numpy as np
-from scipy.spatial import Delaunay, QhullError, cKDTree
+from scipy.spatial import ConvexHull, Delaunay, QhullError, cKDTree
 
 
 def match_measurements(points, rows):
@@ -288,4 +288,91 @@ def clipped_map(xy, values, section):
             triangles.extend((offset, offset+k, offset+k+1) for k in range(1, len(poly)-1))
     if not triangles:
         raise ValueError("No measurement triangles lie entirely within the material section.")
+    return np.asarray(vertices), np.asarray(triangles, dtype=np.int64), np.asarray(scalars)
+
+
+def _clip_halfplane(poly, anchor, normal):
+    """Keep points on the nonpositive side of the oriented line."""
+    if not len(poly):
+        return poly
+    out = []
+    previous = poly[-1]
+    previous_side = float((previous - anchor) @ normal)
+    for current in poly:
+        side = float((current - anchor) @ normal)
+        if (side <= 0) != (previous_side <= 0):
+            out.append(previous + (current - previous) * previous_side / (previous_side - side))
+        if side <= 0:
+            out.append(current)
+        previous, previous_side = current, side
+    return np.asarray(out)
+
+
+def _clip_bisector(poly, point, other):
+    """Keep the half-plane closer to point than to other."""
+    normal = other - point
+    return _clip_halfplane(poly, point + normal / 2, normal)
+
+
+def pixel_map(xy, values, section, spacing_factor=2.0):
+    """Clip flat nearest-point cells to the supported hull and material triangles.
+
+    Cell radii are capped at spacing_factor times the smaller of the local
+    nearest-neighbour distance and the median nearest-neighbour distance.
+    """
+    xy, values, section = (np.asarray(x, dtype=float) for x in (xy, values, section))
+    if len(xy) < 3 or xy.shape != (len(values), 2) or not np.all(np.isfinite(xy)) or not np.all(np.isfinite(values)):
+        raise ValueError("At least three finite, noncollinear measurement points are required.")
+    if not np.isfinite(spacing_factor) or spacing_factor <= 0:
+        raise ValueError("Pixel spacing limit must be positive.")
+    scale = max(1.0, float(np.linalg.norm(np.ptp(xy, axis=0))))
+    tree = cKDTree(xy)
+    if tree.query_pairs(r=max(1e-9, scale * 1e-10)):
+        raise ValueError("Measurement points overlap in the section plane. Resolve duplicate positions before mapping.")
+    try:
+        hull = xy[ConvexHull(xy).vertices]
+    except QhullError as exc:
+        raise ValueError("Measurement points are collinear or coincident.") from exc
+    distances = tree.query(xy, k=2)[0][:, 1]
+    typical = float(np.median(distances))
+    # Allow half a typical spacing beyond edge measurements, like an outer
+    # half-pixel on a regular grid. The local radius cap still limits support.
+    margin = typical / 2
+    low, high = xy.min(axis=0) - 2*margin, xy.max(axis=0) + 2*margin
+    support = np.array([[low[0], low[1]], [high[0], low[1]],
+                        [high[0], high[1]], [low[0], high[1]]])
+    for a, b in zip(hull, np.roll(hull, -1, axis=0)):
+        edge = b - a
+        outward = np.array([edge[1], -edge[0]]) / np.linalg.norm(edge)
+        support = _clip_halfplane(support, a + margin*outward, outward)
+    section_low, section_high = section.min(axis=1), section.max(axis=1)
+    vertices, triangles, scalars = [], [], []
+    angles = np.arange(32) * (2 * np.pi / 32)
+    circle = np.column_stack((np.cos(angles), np.sin(angles)))
+    for i, point in enumerate(xy):
+        radius = spacing_factor * min(float(distances[i]), typical)
+        cell = _clip_triangle(support, point + radius * circle)
+        if len(cell) < 3:
+            continue
+        # Beyond twice the radius a neighbour cannot cut this cell.
+        for j in tree.query_ball_point(point, 2 * radius):
+            if i != j:
+                cell = _clip_bisector(cell, point, xy[j])
+                if len(cell) < 3:
+                    break
+        if len(cell) < 3:
+            continue
+        candidates = np.flatnonzero(np.all(section_high >= cell.min(axis=0), axis=1) &
+                                    np.all(section_low <= cell.max(axis=0), axis=1))
+        for j in candidates:
+            piece = _clip_triangle(cell, section[j])
+            if len(piece) < 3 or abs(_signed_area(piece)) <= 1e-12:
+                continue
+            offset = len(vertices)
+            vertices.extend(piece)
+            scalars.extend([values[i]] * len(piece))
+            triangles.extend((offset, offset+k, offset+k+1) for k in range(1, len(piece)-1)
+                             if abs(_signed_area(piece[[0, k, k+1]])) > 1e-12)
+    if not triangles:
+        raise ValueError("No pixel cells overlap the material section.")
     return np.asarray(vertices), np.asarray(triangles, dtype=np.int64), np.asarray(scalars)
