@@ -84,22 +84,12 @@ except ImportError:
     tifffile = None
 
 
-def resize_dialog_to_available_screen(
-    dialog: QDialog,
-    preferred_width: int,
-    preferred_height: int,
-    margin: int = 80,
-) -> None:
-    """Keep a dialog inside the usable desktop area on smaller displays."""
-    screen = QApplication.primaryScreen()
-    if screen is None:
-        dialog.resize(preferred_width, preferred_height)
-        return
-    available = screen.availableGeometry()
-    dialog.resize(
-        min(int(preferred_width), max(1, available.width() - int(margin))),
-        min(int(preferred_height), max(1, available.height() - int(margin))),
-    )
+from dialog_windows import fit_dialog, show_tool_dialog
+
+
+def resize_dialog_to_available_screen(dialog, preferred_width, preferred_height, margin=80):
+    fit_dialog(dialog, preferred_width, preferred_height, margin)
+
 
 from placement_fit import (
     Measurement,
@@ -5806,7 +5796,7 @@ class MainWindow(QMainWindow):
 
     def open_material_manager(self):
         from diffraction.material_manager import MaterialManager
-        MaterialManager(self).exec_()
+        show_tool_dialog(MaterialManager(self), 1000, 640)
 
     def refresh_count_time_material_items(self, selected_material: Optional[str] = None) -> None:
         names = sorted(set(self.legacy_project_material_laws) | set(self.custom_acquisition_profiles))
@@ -7582,7 +7572,7 @@ class MainWindow(QMainWindow):
         button_box.rejected.connect(dialog.reject)
         layout.addWidget(button_box)
         canvas.draw()
-        dialog.exec_()
+        show_tool_dialog(dialog, 780, 540)
 
     def open_stress_3d_view(self) -> None:
         from stress_view_3d import Stress3DDialog
@@ -7596,25 +7586,20 @@ class MainWindow(QMainWindow):
             rows_by_column[col] = [(label, value) for label, value in rows if label or value]
         selected = {index.column() for index in self.stress_table.selectedIndexes()}
         selected_column = next(iter(selected)) if len(selected) == 1 else self.stress_table.currentColumn()
-        points_path = None
-        try:
-            candidate = Path(self.measurement_source_text)
-            if candidate.is_file():
-                points_path = candidate
-        except (OSError, ValueError):
-            pass
+        # Stress results correspond to measurement points in the Plan prediction
+        # table, not the separate alignment measurements table.
         plan_points = []
-        for row in range(self.measurement_table.rowCount()):
-            items = [self.measurement_table.item(row, col) for col in range(4)]
+        for row in range(self.prediction_table.rowCount()):
+            items = [self.prediction_table.item(row, col) for col in range(4)]
             values = ["" if item is None else item.text().strip() for item in items]
             if any(values):
                 plan_points.append(tuple(values))
         dialog = Stress3DDialog(
             self, columns, rows_by_column, selected_column, load_mesh_as_polydata,
-            mesh=self.model_mesh, mesh_path=self.mesh_path, points_path=points_path,
+            mesh=self.model_mesh, mesh_path=self.mesh_path,
             initial_points=plan_points,
         )
-        dialog.exec_()
+        show_tool_dialog(dialog, 1200, 800)
 
     def selected_stress_map_value_column(self) -> int:
         columns = sorted({index.column() for index in self.stress_table.selectedIndexes()})
@@ -7782,7 +7767,7 @@ class MainWindow(QMainWindow):
         create_button.clicked.connect(create_map)
         button_box.rejected.connect(dialog.reject)
         layout.addWidget(button_box)
-        dialog.exec_()
+        show_tool_dialog(dialog, 620, 520)
 
     def show_stress_2d_map_plot(
         self,
@@ -7836,7 +7821,7 @@ class MainWindow(QMainWindow):
         button_box.rejected.connect(dialog.reject)
         layout.addWidget(button_box)
         canvas.draw()
-        dialog.exec_()
+        show_tool_dialog(dialog, 820, 620)
 
     def _set_stress_output_value(self, row: int, column: int, value: Optional[float], decimals: int) -> None:
         item = self.stress_table.item(row, column)
