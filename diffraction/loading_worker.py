@@ -36,7 +36,16 @@ class SpectrumLoadWorker(QObject):
                         if self.raw_calibration is None:
                             raise ValueError('Load a compatible calibration JSON before analysing NeXus data.')
                         spectra = analyze_sample_nexus(path, self.raw_calibration)
-                        entries = [(spectrum, None, None) for spectrum in spectra]
+                        entries = []
+                        for spectrum in spectra:
+                            warning = None
+                            if spectrum.metadata.get("calibration_extrapolated"):
+                                low, high = spectrum.metadata["calibration_accepted_peak_range_us"]
+                                warning = (
+                                    f"{path.name}, bank {spectrum.bank_number}: calibration extrapolates beyond "
+                                    f"accepted CeO2 peaks ({low:.1f}–{high:.1f} µs)."
+                                )
+                            entries.append((spectrum, None, warning))
                     else:
                         spectrum = load_focused_spectrum(path)
                         result, warning = None, None
@@ -52,3 +61,4 @@ class SpectrumLoadWorker(QObject):
                 self.progress.emit(completed, len(self.paths))
         finally:
             self.finished.emit(self.cancel_event.is_set())
+

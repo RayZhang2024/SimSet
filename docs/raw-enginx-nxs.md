@@ -1,5 +1,25 @@
 # Raw ENGIN-X NXS calibration and focusing
 
+## CeO2 ToF selection
+
+Create Calibration defaults to automatic selection. The lower limit is
+15,978.6 µs and the upper limit is the highest valid corrected CeO2 bin
+centre for each bank. Invalid or uncovered bins do not extend the range.
+The previous fixed upper limit of 40,744.4 µs is no longer used in this
+raw workflow. Higher-ToF reflections can participate if they pass the
+existing peak-fit and outlier checks.
+
+Select **Use custom ToF range** to enter both limits in µs. The upper
+limit must exceed the lower limit. Each bank clips the request to its
+available valid data and reports an error if there is no overlap.
+Process both banks again after changing the selection.
+
+Calibration details and the saved JSON record the requested selection,
+effective per-bank limits and the span of accepted peak centres. Data
+availability alone does not establish calibration accuracy. Applying
+the calibration beyond the accepted peak span produces an extrapolation
+warning. Older bundles without this metadata remain readable.
+
 ## Scope and convention
 
 The raw workflow supports the supplied ENGIN-X histogram NeXus layout at
@@ -178,3 +198,4 @@ confirmation of the nominal geometry provenance, and separation of V-Nb
 structure from detector response. The fitted DIFA is empirical and has not
 been independently separated from focusing or geometry error; the different
 whole-pattern estimate is retained for comparison, not substituted.
+

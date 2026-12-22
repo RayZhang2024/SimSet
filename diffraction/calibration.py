@@ -34,6 +34,34 @@ OPENGENIE_CALIBRATION_TOF_MIN = 15978.6
 OPENGENIE_CALIBRATION_TOF_MAX = 40744.4
 
 
+def resolve_ceo2_tof_range(
+    spectrum: FocusedSpectrum,
+    tof_min: float = OPENGENIE_CALIBRATION_TOF_MIN,
+    tof_max: Optional[float] = None,
+) -> tuple[float, float]:
+    """Clip requested limits to valid corrected CeO2 bin centres."""
+    if not math.isfinite(tof_min) or (tof_max is not None and not math.isfinite(tof_max)):
+        raise ValueError("ToF limits must be finite numbers.")
+    if tof_max is not None and tof_max <= tof_min:
+        raise ValueError("The upper ToF limit must be greater than the lower limit.")
+    x = np.asarray(spectrum.x_centres, dtype=float)
+    y = np.asarray(spectrum.y, dtype=float)
+    valid = np.isfinite(x) & np.isfinite(y)
+    if spectrum.e is not None:
+        e = np.asarray(spectrum.e, dtype=float)
+        valid &= np.isfinite(e) & (e > 0)
+    if not np.any(valid):
+        raise ValueError("The corrected CeO2 spectrum has no valid bins.")
+    low = max(float(tof_min), float(np.min(x[valid])))
+    high = float(np.max(x[valid]))
+    if tof_max is not None:
+        high = min(high, float(tof_max))
+    selected = x[valid & (x >= low) & (x <= high)]
+    if high <= low or np.unique(selected).size < 2:
+        raise ValueError("The requested ToF range does not overlap valid CeO2 data.")
+    return low, high
+
+
 def _emit_calibration_progress(
     callback: Optional[CalibrationProgressCallback],
     stage: str,
@@ -50,6 +78,26 @@ def _prominence_threshold(y: np.ndarray) -> float:
         return 1.0
     spread = float(np.nanpercentile(finite, 99.5) - np.nanpercentile(finite, 25.0))
     return max(spread * 0.18, float(np.nanmax(finite)) * 0.04, 1.0)
+
+
+def _find_valid_peaks(
+    y: np.ndarray, valid: np.ndarray, *, prominence: float, distance: int = 12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find peaks within contiguous valid bins without creating artificial edges."""
+    from scipy.signal import find_peaks
+
+    indices = np.flatnonzero(np.asarray(valid, dtype=bool) & np.isfinite(y))
+    if not indices.size:
+        return np.array([], dtype=int), np.array([], dtype=float)
+    segments = np.split(indices, np.flatnonzero(np.diff(indices) > 1) + 1)
+    peaks, prominences = [], []
+    for segment in segments:
+        if segment.size < 3:
+            continue
+        local, properties = find_peaks(y[segment], prominence=prominence, distance=distance)
+        peaks.extend(segment[local])
+        prominences.extend(properties["prominences"])
+    return np.asarray(peaks, dtype=int), np.asarray(prominences, dtype=float)
 
 
 def _match_window(expected_tof: float, x_span: float) -> float:
@@ -411,8 +459,6 @@ def refine_ceo2_calibration(
     tof_min: float = OPENGENIE_CALIBRATION_TOF_MIN,
     tof_max: float = OPENGENIE_CALIBRATION_TOF_MAX,
 ) -> CalibrationResult:
-    from scipy.signal import find_peaks
-
     validate_cubic_fm3m_phase(ceo2_phase)
     if not any(atom.element.upper().startswith("CE") for atom in ceo2_phase.atoms):
         raise ValueError("CeO2 calibration requires a phase with a Ce atom site.")
@@ -441,9 +487,12 @@ def refine_ceo2_calibration(
     if not reflections:
         raise ValueError("No CeO2 reflections are expected in the histogram range.")
 
-    prominence_threshold = _prominence_threshold(y)
-    peak_indices, properties = find_peaks(y, prominence=prominence_threshold, distance=12)
-    prominences = properties.get("prominences", np.zeros(peak_indices.size, dtype=float))
+    valid = np.isfinite(x) & np.isfinite(y)
+    if ceo2_spectrum.e is not None:
+        valid &= np.isfinite(ceo2_spectrum.e) & (ceo2_spectrum.e > 0)
+    in_range = valid & (x >= fit_tof_min) & (x <= fit_tof_max)
+    prominence_threshold = _prominence_threshold(y[in_range])
+    peak_indices, prominences = _find_valid_peaks(y, in_range, prominence=prominence_threshold)
     used_peak_indices: set[int] = set()
     peak_results: list[CalibrationPeakResult] = []
     x_span = float(np.max(x) - np.min(x))
@@ -456,7 +505,8 @@ def refine_ceo2_calibration(
         window = _match_window(expected_tof, x_span)
         nearby = np.flatnonzero(np.abs(x[peak_indices] - expected_tof) <= window)
         if nearby.size == 0:
-            local_candidates = np.flatnonzero(np.abs(x - expected_tof) <= window)
+            # Retain the local-maximum fallback for weak peaks, using valid bins only.
+            local_candidates = np.flatnonzero(in_range & (np.abs(x - expected_tof) <= window))
             if local_candidates.size == 0:
                 peak_results.append(
                     CalibrationPeakResult(
@@ -492,7 +542,7 @@ def refine_ceo2_calibration(
             )
             continue
         fit_half_width = max(window, 8.0 * float(np.median(np.diff(x))))
-        fit_mask = (x >= float(x[peak_index]) - fit_half_width) & (x <= float(x[peak_index]) + fit_half_width)
+        fit_mask = in_range & (x >= float(x[peak_index]) - fit_half_width) & (x <= float(x[peak_index]) + fit_half_width)
         if int(np.count_nonzero(fit_mask)) < 8:
             peak_results.append(
                 CalibrationPeakResult(
@@ -808,3 +858,4 @@ def refine_raw_ceo2_bank_calibration(
         single_peak_rms_residual_tof=rms,
         pattern_profile_parameters=profile_parameters,
     )
+

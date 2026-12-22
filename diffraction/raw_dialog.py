@@ -9,6 +9,7 @@ from PyQt5.QtWidgets import (
     QLineEdit, QPushButton, QTextEdit, QVBoxLayout,
 )
 
+from .calibration import OPENGENIE_CALIBRATION_TOF_MIN, OPENGENIE_CALIBRATION_TOF_MAX
 from .raw_previews import Ceo2FitPreview, OpenBeamPreview, QuadraticCalibrationPreview
 from .raw_workflow import RawCalibrationBundle, create_raw_calibration_bundle, save_raw_calibration_bundle
 
@@ -58,6 +59,15 @@ def bundle_details(bundle: RawCalibrationBundle, filename: Optional[str] = None)
             f"  Masked spectra={record.focusing.get('masked_spectrum_ids', [])}",
             f"  Individual-peak {'linear' if record.calibration_model.startswith('linear') else 'quadratic'} calibration diagnostics:",
         ])
+        selection = bundle.ceo2_standard.get("tof_selection", {})
+        bank_range = selection.get("banks", {}).get(str(record.bank_number), {})
+        if bank_range:
+            lines.insert(
+                len(lines) - 1,
+                f"  ToF selection={selection.get('mode')}; requested={selection.get('requested_range_us')} µs; "
+                f"effective={bank_range.get('effective_range_us')} µs; "
+                f"accepted peak span={bank_range.get('accepted_peak_range_us')} µs",
+            )
         for peak in record.peak_diagnostics:
             state = "accepted" if peak.get("accepted") else f"rejected: {peak.get('rejection_reason')}"
             lines.append(
@@ -95,6 +105,33 @@ class CreateCalibrationDialog(QDialog):
         self.smooth_reference = QCheckBox("Smooth reference response")
         self.smooth_reference.setChecked(True)
         form.addRow("Reference processing", self.smooth_reference)
+        self.custom_tof_range = QCheckBox("Use custom ToF range")
+        form.addRow("CeO2 ToF range", self.custom_tof_range)
+        self.tof_min = QLineEdit(str(OPENGENIE_CALIBRATION_TOF_MIN))
+        self.tof_max = QLineEdit(str(OPENGENIE_CALIBRATION_TOF_MAX))
+        self.tof_min.setEnabled(False)
+        self.tof_max.setEnabled(False)
+        range_row = QHBoxLayout()
+        range_row.addWidget(QLabel("Lower"))
+        range_row.addWidget(self.tof_min)
+        range_row.addWidget(QLabel("Upper"))
+        range_row.addWidget(self.tof_max)
+        range_row.addWidget(QLabel("µs"))
+        form.addRow("Custom limits", range_row)
+        self.tof_mode_note = QLabel("Automatic uses 15,978.6 µs to the highest valid CeO2 ToF in each bank.")
+        self.tof_mode_note.setWordWrap(True)
+        form.addRow("", self.tof_mode_note)
+        self.custom_tof_range.toggled.connect(
+            lambda checked: self.tof_mode_note.setText(
+                "Enter the lower and upper limits in µs. Limits are clipped to valid CeO2 data."
+                if checked else "Automatic uses 15,978.6 µs to the highest valid CeO2 ToF in each bank."
+            )
+        )
+        self.custom_tof_range.toggled.connect(self.tof_min.setEnabled)
+        self.custom_tof_range.toggled.connect(self.tof_max.setEnabled)
+        self.custom_tof_range.setToolTip(
+            "Automatic uses 15978.6 µs as the lower limit and the highest valid corrected CeO2 ToF per bank."
+        )
         layout.addLayout(form)
 
         actions = QHBoxLayout()
@@ -131,6 +168,30 @@ class CreateCalibrationDialog(QDialog):
         self.diagnostics = QTextEdit()
         self.diagnostics.setReadOnly(True)
         layout.addWidget(self.diagnostics, 1)
+        self.custom_tof_range.toggled.connect(self._range_changed)
+        self.tof_min.textChanged.connect(self._range_changed)
+        self.tof_max.textChanged.connect(self._range_changed)
+
+    def _range_changed(self, *_args) -> None:
+        if self.bundle is None:
+            return
+        self.bundle = None
+        self._run_diagnostics = None
+        self.save_button.setEnabled(False)
+        for button in (self.open_beam_preview_button, self.ceo2_review_button, self.quadratic_review_button):
+            button.setEnabled(False)
+        self.status.setText("ToF selection changed. Process both banks again before saving.")
+
+    def _tof_range(self) -> tuple[float, float] | None:
+        if not self.custom_tof_range.isChecked():
+            return None
+        try:
+            low, high = float(self.tof_min.text()), float(self.tof_max.text())
+        except ValueError as exc:
+            raise ValueError("Enter numeric lower and upper ToF limits in µs.") from exc
+        if not np.isfinite(low) or not np.isfinite(high) or high <= low:
+            raise ValueError("Enter finite ToF limits with the upper limit greater than the lower limit.")
+        return low, high
 
     def _path_row(self, form: QFormLayout, label: str) -> QLineEdit:
         edit = QLineEdit()
@@ -169,6 +230,7 @@ class CreateCalibrationDialog(QDialog):
                 reference, ceo2, self.diffraction_tab.calibration_phase,
                 masked_spectrum_ids=masks,
                 smooth_reference=self.smooth_reference.isChecked(),
+                tof_range_us=self._tof_range(),
             )
             self.diagnostics.setPlainText(bundle_details(self.bundle))
             self.save_button.setEnabled(True)
@@ -221,3 +283,4 @@ class CalibrationDetailsDialog(QDialog):
 
 
 RawNexusCalibrationDialog = CreateCalibrationDialog
+
