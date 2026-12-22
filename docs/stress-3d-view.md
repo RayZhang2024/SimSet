@@ -4,6 +4,9 @@ In the Stress tab, select a result column and click **3D View**. The dialog
 uses the currently loaded Plan mesh and measurement table when available.
 Browse to replace either input within the dialog. The Plan and Stress tables
 remain unchanged. Select a result column, then click **Update**.
+When both Plan inputs are available the view is calculated automatically.
+**Use Plan data** restores the inputs captured when the dialog opened, including
+the current Plan measurement table. Browsing changes only the dialog inputs.
 
 The measurement CSV uses the Plan format with `label,model_x,model_y,model_z`
 headers. Coordinates are in model space, in mm. Additional stage columns are
@@ -32,6 +35,19 @@ Use the plane selector to display all sections or one section. The colour scale
 is shared across sections. Adjust model opacity to see internal maps, toggle
 measurement markers, or select **Points only**. Rotate and zoom with the
 PyVista controls and use **Reset camera** to restore the view.
+
+## Viewer controls
+
+Hide the settings sidebar with **Settings** to give the viewer more space.
+**View normal to section** points the camera perpendicular to the selected
+section. If all sections are shown, choose a section when prompted.
+The advanced settings contain plane detection, pixel spacing and colour limits.
+
+With **Hover details** enabled, hover over a measurement marker or pixel to
+see its Point ID and measured value. Pixel cells report the measurement that
+owns the cell. Hovering over an interpolated surface reports an interpolated
+value without assigning it a measurement ID. Hover details are hidden while
+rotating or zooming.
 
 ## Pixel map
 
