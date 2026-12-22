@@ -32,3 +32,29 @@ Use the plane selector to display all sections or one section. The colour scale
 is shared across sections. Adjust model opacity to see internal maps, toggle
 measurement markers, or select **Points only**. Rotate and zoom with the
 PyVista controls and use **Reset camera** to restore the view.
+
+## Pixel map
+
+Select **Pixel map (nearest point)** for flat-colour cells. Every cell uses
+the measured value of its nearest point in the section plane. Cells follow
+unequal spacing and may be polygons. They are clipped to the material
+section, including holes, and to the measurement convex hull expanded by half
+the median nearest-neighbour spacing. The expansion gives outer grid points
+approximately a half-pixel of support beyond the edge. The cell radius is
+limited to the spacing factor times the smaller of the local nearest-neighbour
+distance and the median nearest-neighbour distance. This avoids extending an
+isolated measurement over a large empty region. Increase or decrease the
+**Pixel spacing limit** and select **Update** to recalculate. The cells represent
+nearest-point assignments and do not measure stress throughout their area.
+Coincident projected points and unsuitable sections fall back to markers.
+
+## Colour scale
+
+The automatic range uses finite matched values across all sections, regardless
+of the displayed section. Tick precision adapts to the range and switches to
+scientific notation for very small or large values. The scale title includes
+the selected column and its units where known. Constant data receive a small
+nonzero range. Use **Manual colour range** and **Apply scale** to compare
+datasets with the same units and limits. Values beyond those limits use the
+end colours. **Centre on zero** makes the range symmetric about zero, useful
+for signed stress and strain values.
