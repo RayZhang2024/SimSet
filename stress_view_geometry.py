@@ -340,7 +340,7 @@ def _directional_spacing(xy):
     return np.asarray(spacing)
 
 
-def pixel_map(xy, values, section, spacing_factor=2.0):
+def pixel_map(xy, values, section, spacing_factor=2.0, *, return_owners=False):
     """Clip flat nearest-point cells to the supported hull and material triangles.
 
     Cell radii are capped using local directional spacing and its median.
@@ -382,7 +382,7 @@ def pixel_map(xy, values, section, spacing_factor=2.0):
         outward = np.array([edge[1], -edge[0]]) / np.linalg.norm(edge)
         support = _clip_halfplane(support, a + edge_margin*outward, outward)
     section_low, section_high = section.min(axis=1), section.max(axis=1)
-    vertices, triangles, scalars = [], [], []
+    vertices, triangles, scalars, owners = [], [], [], []
     angles = np.arange(32) * (2 * np.pi / 32)
     circle = np.column_stack((np.cos(angles), np.sin(angles)))
     for i, point in enumerate(xy):
@@ -407,8 +407,11 @@ def pixel_map(xy, values, section, spacing_factor=2.0):
             offset = len(vertices)
             vertices.extend(piece)
             scalars.extend([values[i]] * len(piece))
-            triangles.extend((offset, offset+k, offset+k+1) for k in range(1, len(piece)-1)
-                             if abs(_signed_area(piece[[0, k, k+1]])) > 1e-12)
+            for k in range(1, len(piece)-1):
+                if abs(_signed_area(piece[[0, k, k+1]])) > 1e-12:
+                    triangles.append((offset, offset+k, offset+k+1))
+                    owners.append(i)
     if not triangles:
         raise ValueError("No pixel cells overlap the material section.")
-    return np.asarray(vertices), np.asarray(triangles, dtype=np.int64), np.asarray(scalars)
+    result = (np.asarray(vertices), np.asarray(triangles, dtype=np.int64), np.asarray(scalars))
+    return (*result, np.asarray(owners, dtype=np.int64)) if return_owners else result
