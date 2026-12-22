@@ -25,6 +25,8 @@ discarded, which can leave gaps near concave edges or holes. No edge
 extrapolation is performed. An open or non-manifold mesh cannot reliably
 define a filled section. Too few noncollinear points, unsuitable geometry or
 ambiguous grouping result in coloured point markers instead of an inferred map.
+Coincident projected measurement positions also disable interpolation for that
+section. Resolve duplicate positions before updating the map.
 
 Use the plane selector to display all sections or one section. The colour scale
 is shared across sections. Adjust model opacity to see internal maps, toggle
