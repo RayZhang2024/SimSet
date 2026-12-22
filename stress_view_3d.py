@@ -14,8 +14,9 @@ from PyQt5.QtWidgets import (
 )
 
 from stress_view_geometry import (
-    clipped_map, detect_planes, match_measurements, match_warnings, plane_basis, section_triangles,
+    clipped_map, detect_planes, match_measurements, match_warnings, pixel_map, plane_basis, section_triangles,
 )
+from stress_view_scale import metric_label, scale_format, scale_range
 
 
 def read_measurement_points(path):
@@ -42,6 +43,7 @@ class Stress3DDialog(QDialog):
         self.xyz = np.empty((0, 3))
         self.values = np.empty(0)
         self._camera_initialized = False
+        self._scale_bounds = None
         root = QVBoxLayout(self)
         form = QFormLayout()
         root.addLayout(form)
@@ -92,7 +94,34 @@ class Stress3DDialog(QDialog):
         self.plane = QComboBox()
         self.plane.addItem("All planes")
         self.mode = QComboBox()
-        self.mode.addItems(["Interpolated map", "Points only"])
+        self.mode.addItems(["Interpolated map", "Pixel map (nearest point)", "Points only"])
+        self.spacing = QDoubleSpinBox()
+        self.spacing.setDecimals(1)
+        self.spacing.setRange(0.1, 20.0)
+        self.spacing.setValue(2.0)
+        self.spacing.setSingleStep(0.5)
+        self.spacing.setToolTip("Maximum cell radius in units of local/median point spacing.")
+        form.addRow("Pixel spacing limit ×", self.spacing)
+        self.manual_scale = QCheckBox("Manual colour range")
+        self.scale_min = QLineEdit()
+        self.scale_max = QLineEdit()
+        self.scale_min.setPlaceholderText("Minimum")
+        self.scale_max.setPlaceholderText("Maximum")
+        self.scale_min.setEnabled(False)
+        self.scale_max.setEnabled(False)
+        self.zero_scale = QCheckBox("Centre on zero")
+        scale_row = QWidget()
+        scale_layout = QHBoxLayout(scale_row)
+        scale_layout.setContentsMargins(0, 0, 0, 0)
+        scale_layout.addWidget(self.manual_scale)
+        scale_layout.addWidget(self.scale_min)
+        scale_layout.addWidget(self.scale_max)
+        scale_layout.addWidget(self.zero_scale)
+        apply_scale = QPushButton("Apply scale")
+        scale_layout.addWidget(apply_scale)
+        form.addRow("Colour scale", scale_row)
+        self.scale_status = QLabel("")
+        form.addRow("", self.scale_status)
         self.show_points = QCheckBox("Show points")
         self.show_points.setChecked(True)
         self.opacity = QSlider(Qt.Horizontal)
@@ -122,9 +151,13 @@ class Stress3DDialog(QDialog):
         root.addWidget(close)
         self.plane.currentIndexChanged.connect(self.render_view)
         self.mode.currentIndexChanged.connect(self.render_view)
+        self.spacing.valueChanged.connect(self.invalidate_data)
+        self.manual_scale.toggled.connect(self._toggle_manual_scale)
+        self.zero_scale.toggled.connect(self.apply_scale)
+        apply_scale.clicked.connect(self.apply_scale)
         self.show_points.toggled.connect(self.render_view)
         self.opacity.valueChanged.connect(self.render_view)
-        self.column.currentIndexChanged.connect(self.invalidate_data)
+        self.column.currentIndexChanged.connect(self._column_changed)
         self.tolerance.valueChanged.connect(self.invalidate_data)
         self.manual.toggled.connect(self.invalidate_data)
         for box in self.normal_fields:
@@ -136,6 +169,37 @@ class Stress3DDialog(QDialog):
                 self.status.setText(str(exc))
         if self.mesh is not None:
             self.render_view()
+
+    def _toggle_manual_scale(self, checked):
+        self.scale_min.setEnabled(checked)
+        self.scale_max.setEnabled(checked)
+        if checked and len(self.values):
+            low, high = scale_range(self.values)
+            self.scale_min.setText(f"{low:.16g}")
+            self.scale_max.setText(f"{high:.16g}")
+        self.apply_scale()
+
+    def _column_changed(self, *_args):
+        # Bounds can have different units after changing the metric.
+        self.manual_scale.setChecked(False)
+        self.scale_min.clear()
+        self.scale_max.clear()
+        self.invalidate_data()
+
+    def apply_scale(self, *_args):
+        try:
+            bounds = None
+            if self.manual_scale.isChecked():
+                try:
+                    bounds = (float(self.scale_min.text()), float(self.scale_max.text()))
+                except ValueError as exc:
+                    raise ValueError("Enter numeric minimum and maximum colour limits.") from exc
+                scale_range([], bounds)
+            self._scale_bounds = bounds
+            self.scale_status.setText("")
+            self.render_view()
+        except ValueError as exc:
+            self.scale_status.setText(str(exc))
 
     def invalidate_data(self, *_args):
         self.sections = []
@@ -203,16 +267,24 @@ class Stress3DDialog(QDialog):
                 for ids in groups:
                     origin = self.xyz[ids].mean(axis=0)
                     deviation = np.abs((self.xyz[ids] - origin) @ normal)
-                    section = {"ids": ids, "origin": origin, "mesh": None}
+                    section = {"ids": ids, "origin": origin, "mesh": None, "pixel_mesh": None}
                     try:
                         section_xy = section_triangles(self.mesh, origin, normal, u, v)
                         xy = np.column_stack(((self.xyz[ids]-origin) @ u, (self.xyz[ids]-origin) @ v))
-                        vertices, faces, values = clipped_map(xy, self.values[ids], section_xy)
-                        xyz = origin + vertices[:, :1]*u + vertices[:, 1:]*v
-                        faces = np.column_stack((np.full(len(faces), 3), faces)).ravel()
-                        surface = pv.PolyData(xyz, faces)
-                        surface["value"] = values
-                        section["mesh"] = surface
+                        for key, builder in (("mesh", clipped_map), ("pixel_mesh", pixel_map)):
+                            try:
+                                if key == "pixel_mesh":
+                                    vertices, faces, values = builder(xy, self.values[ids], section_xy, self.spacing.value())
+                                else:
+                                    vertices, faces, values = builder(xy, self.values[ids], section_xy)
+                                xyz = origin + vertices[:, :1]*u + vertices[:, 1:]*v
+                                faces = np.column_stack((np.full(len(faces), 3), faces)).ravel()
+                                surface = pv.PolyData(xyz, faces)
+                                surface["value"] = values
+                                section[key] = surface
+                            except (ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+                                name = "Pixel" if key == "pixel_mesh" else "Interpolated"
+                                notes.append(f"Section {len(self.sections)+1} {name} map: {exc}")
                     except (ValueError, RuntimeError) as exc:
                         notes.append(f"Section {len(self.sections)+1}: {exc} Points remain available.")
                     self.sections.append(section)
@@ -245,26 +317,28 @@ class Stress3DDialog(QDialog):
             self.plotter.add_mesh(self.mesh, color="lightgray", opacity=self.opacity.value()/100,
                                   name="model", reset_camera=False, render=False)
         if len(self.values):
-            low, high = float(self.values.min()), float(self.values.max())
-            if low == high:
-                low, high = low - 1e-6, high + 1e-6
-            label = self.column.currentText()
+            low, high = scale_range(self.values, self._scale_bounds, self.zero_scale.isChecked())
+            label = metric_label(self.column.currentText(), self.column.currentData())
             selected = self.plane.currentData()
             visible = [s for i, s in enumerate(self.sections) if selected in (-1, i, None)]
-            if self.mode.currentIndex() == 0:
+            mode = self.mode.currentIndex()
+            key = "pixel_mesh" if mode == 1 else "mesh"
+            mapped = False
+            if mode != 2:
                 for i, section in enumerate(visible):
-                    if section["mesh"] is not None:
-                        self.plotter.add_mesh(section["mesh"], scalars="value", cmap="viridis",
-                                              clim=(low, high), show_scalar_bar=not i,
-                                              scalar_bar_args={"title": label}, name=f"section{i}",
+                    if section.get(key) is not None:
+                        self.plotter.add_mesh(section[key], scalars="value", cmap="viridis",
+                                              clim=(low, high), show_scalar_bar=False, lighting=False,
+                                              name=f"section{i}",
                                               reset_camera=False, render=False)
+                        mapped = True
             ids = np.array([], dtype=int)
-            if self.show_points.isChecked() or self.mode.currentIndex() == 1 or not visible:
+            if self.show_points.isChecked() or mode == 2 or not visible:
                 ids = np.arange(len(self.xyz)) if selected in (-1, None) or not visible else visible[0]["ids"]
             else:
                 # Failed sections and ungrouped measurements must remain visible
                 # even if other sections have maps and Show points is unchecked.
-                failed = [s["ids"] for s in visible if s["mesh"] is None]
+                failed = [s["ids"] for s in visible if s.get(key) is None]
                 if selected in (-1, None):
                     grouped = np.concatenate([s["ids"] for s in self.sections]) if self.sections else np.array([], dtype=int)
                     failed.append(np.setdiff1d(np.arange(len(self.xyz)), grouped))
@@ -276,8 +350,9 @@ class Stress3DDialog(QDialog):
                 self.plotter.add_mesh(points, scalars="value", cmap="viridis", clim=(low, high),
                                       point_size=9, render_points_as_spheres=True,
                                       show_scalar_bar=False, reset_camera=False, render=False)
-            if not self.plotter.scalar_bars:
-                self.plotter.add_scalar_bar(title=label) if self.plotter.mapper is not None else None
+                mapped = True
+            if mapped:
+                self.plotter.add_scalar_bar(title=label, fmt=scale_format(low, high), n_labels=5)
         if not self._camera_initialized and (self.mesh is not None or len(self.xyz)):
             self.plotter.reset_camera()
             self._camera_initialized = True
