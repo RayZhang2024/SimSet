@@ -38,12 +38,17 @@ PyVista controls and use **Reset camera** to restore the view.
 Select **Pixel map (nearest point)** for flat-colour cells. Every cell uses
 the measured value of its nearest point in the section plane. Cells follow
 unequal spacing and may be polygons. They are clipped to the material
-section, including holes, and to the measurement convex hull expanded by half
-the median nearest-neighbour spacing. The expansion gives outer grid points
-approximately a half-pixel of support beyond the edge. The cell radius is
-limited to the spacing factor times the smaller of the local nearest-neighbour
-distance and the median nearest-neighbour distance. This avoids extending an
-isolated measurement over a large empty region. Increase or decrease the
+section, including holes, and to a modest expansion of the measurement convex
+hull. Each hull edge uses half the observed spacing perpendicular to that
+edge, bounded by the typical directional spacing. This gives outer grid points
+approximately a half-pixel of support beyond the edge.
+
+For each point, directional spacing is estimated from the shortest Delaunay
+edge that makes a meaningful angle with its nearest edge. The radius is
+limited to the spacing factor times the smaller of that local estimate and
+the median directional spacing. This accommodates elongated grids while
+limiting isolated measurements. Irregular layouts, abrupt changes in spacing
+and sparse data can still produce gaps or oversized cells. Increase or decrease the
 **Pixel spacing limit** and select **Update** to recalculate. The cells represent
 nearest-point assignments and do not measure stress throughout their area.
 Coincident projected points and unsuitable sections fall back to markers.
