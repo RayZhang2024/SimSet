@@ -314,11 +314,37 @@ def _clip_bisector(poly, point, other):
     return _clip_halfplane(poly, point + normal / 2, normal)
 
 
+def _directional_spacing(xy):
+    """Estimate local 2-D spacing from short, nonparallel Delaunay edges.
+
+    The nearest neighbour alone underestimates pixel extent for elongated grids.
+    Use the shortest edge making a meaningful angle with the nearest edge.
+    """
+    try:
+        triangulation = Delaunay(xy)
+    except QhullError as exc:
+        raise ValueError("Measurement points are collinear or coincident.") from exc
+    offsets, neighbours = triangulation.vertex_neighbor_vertices
+    spacing = []
+    for i, point in enumerate(xy):
+        vectors = xy[neighbours[offsets[i]:offsets[i+1]]] - point
+        lengths = np.linalg.norm(vectors, axis=1)
+        order = np.argsort(lengths)
+        if not len(order) or lengths[order[0]] <= 0:
+            raise ValueError("Measurement points overlap in the section plane.")
+        first = order[0]
+        direction = vectors[first] / lengths[first]
+        cross = np.abs(direction[0]*vectors[:, 1] - direction[1]*vectors[:, 0])
+        transverse = [j for j in order if cross[j] >= 0.25 * lengths[j]]
+        spacing.append(float(lengths[transverse[0]] if transverse else lengths[first]))
+    return np.asarray(spacing)
+
+
 def pixel_map(xy, values, section, spacing_factor=2.0):
     """Clip flat nearest-point cells to the supported hull and material triangles.
 
-    Cell radii are capped at spacing_factor times the smaller of the local
-    nearest-neighbour distance and the median nearest-neighbour distance.
+    Cell radii are capped using local directional spacing and its median.
+    This accommodates elongated grids while limiting isolated points.
     """
     xy, values, section = (np.asarray(x, dtype=float) for x in (xy, values, section))
     if len(xy) < 3 or xy.shape != (len(values), 2) or not np.all(np.isfinite(xy)) or not np.all(np.isfinite(values)):
@@ -334,23 +360,33 @@ def pixel_map(xy, values, section, spacing_factor=2.0):
     except QhullError as exc:
         raise ValueError("Measurement points are collinear or coincident.") from exc
     distances = tree.query(xy, k=2)[0][:, 1]
-    typical = float(np.median(distances))
-    # Allow half a typical spacing beyond edge measurements, like an outer
-    # half-pixel on a regular grid. The local radius cap still limits support.
-    margin = typical / 2
-    low, high = xy.min(axis=0) - 2*margin, xy.max(axis=0) + 2*margin
-    support = np.array([[low[0], low[1]], [high[0], low[1]],
-                        [high[0], high[1]], [low[0], high[1]]])
+    directional = _directional_spacing(xy)
+    typical = float(np.median(directional))
+    typical_nearest = float(np.median(distances))
+    # Estimate half-pixel support normal to each hull edge. In a rectangular
+    # grid this gives different margins along the long and short grid axes.
+    margins = []
     for a, b in zip(hull, np.roll(hull, -1, axis=0)):
         edge = b - a
         outward = np.array([edge[1], -edge[0]]) / np.linalg.norm(edge)
-        support = _clip_halfplane(support, a + margin*outward, outward)
+        depths = (a - xy) @ outward
+        positive = depths[depths > max(scale * 1e-9, typical_nearest * 1e-6)]
+        depth = float(positive.min()) if positive.size else typical_nearest
+        margins.append(0.5 * min(max(depth, typical_nearest), typical))
+    margin = max(margins)
+    low, high = xy.min(axis=0) - 2*margin, xy.max(axis=0) + 2*margin
+    support = np.array([[low[0], low[1]], [high[0], low[1]],
+                        [high[0], high[1]], [low[0], high[1]]])
+    for (a, b), edge_margin in zip(zip(hull, np.roll(hull, -1, axis=0)), margins):
+        edge = b - a
+        outward = np.array([edge[1], -edge[0]]) / np.linalg.norm(edge)
+        support = _clip_halfplane(support, a + edge_margin*outward, outward)
     section_low, section_high = section.min(axis=1), section.max(axis=1)
     vertices, triangles, scalars = [], [], []
     angles = np.arange(32) * (2 * np.pi / 32)
     circle = np.column_stack((np.cos(angles), np.sin(angles)))
     for i, point in enumerate(xy):
-        radius = spacing_factor * min(float(distances[i]), typical)
+        radius = spacing_factor * min(float(directional[i]), typical)
         cell = _clip_triangle(support, point + radius * circle)
         if len(cell) < 3:
             continue
