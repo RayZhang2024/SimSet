@@ -65,6 +65,13 @@ class StressGeometryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             clipped_map(np.array([[.5, .5], [2.5, .5], [1.5, 2.5]]), [1, 2, 3], section)
 
+    def test_coincident_projected_points_do_not_choose_arbitrary_values(self):
+        section = np.array([[[0, 0], [2, 0], [2, 2]], [[0, 0], [2, 2], [0, 2]]])
+        for separation in (0., 1e-11):
+            xy = np.array([[.1, .1], [1.9, .1], [.1, 1.9], [.1+separation, .1]])
+            with self.subTest(separation=separation), self.assertRaisesRegex(ValueError, "overlap"):
+                clipped_map(xy, [1, 2, 3, 99], section)
+
     def test_mesh_sections_with_holes_and_open_mesh(self):
         try:
             import pyvista as pv
