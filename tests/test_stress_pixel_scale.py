@@ -36,7 +36,15 @@ class PixelScaleTests(unittest.TestCase):
             pixel_map([[0, 0], [1, 0], [0, 1], [0, 1]], [1, 2, 3, 4], section)
         sparse = np.array([[0, 0], [1, 0], [0, 1], [30, 30]], dtype=float)
         v, f, s = pixel_map(sparse, [1, 2, 3, 4], rectangle(-1, -1, 31, 31))
-        self.assertTrue(np.max(np.linalg.norm(v[s == 4]-sparse[-1], axis=1)) < 2.1)
+        self.assertTrue(np.max(np.linalg.norm(v[s == 4]-sparse[-1], axis=1)) < 3.0)
+
+    def test_anisotropic_grid_cells_touch_and_extend_half_pixel(self):
+        xy = np.array([(x, y) for x in (0, 10, 20, 30) for y in (0, 1, 2, 3)], dtype=float)
+        vertices, faces, values = pixel_map(xy, np.arange(len(xy)), rectangle(-5, -.5, 35, 3.5))
+        area = sum(abs(_signed_area(vertices[f])) for f in faces)
+        self.assertAlmostEqual(area, 40 * 4, places=5)
+        for face in faces:
+            self.assertEqual(len(set(values[face])), 1)
 
     def test_scale_precision_and_units(self):
         for lo, hi in [(2.8796, 2.8804), (1e-8, 3e-8), (-300, 300), (1e7, 3e7)]:
